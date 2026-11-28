@@ -105,6 +105,9 @@ DEFAULTS: dict[str, Any] = {
         "port": 8080,
         "fps": 8,                # frames a second sent to the view
         "width": 960,            # the view is downscaled to this
+        # Calibration (/calibrate) can only be changed from the device itself
+        # unless this is true -- matters when host is opened to the network.
+        "allow_remote_changes": False,
     },
     "analysis_overrides": {},
 }

@@ -50,6 +50,7 @@ PAGE = """<!doctype html>
     <span id="motion" class="muted"></span>
     <span id="queue" class="muted"></span>
     <span id="last" class="muted"></span>
+    <a href="/calibrate" style="margin-left:auto;color:#9fd3cb">calibrate</a>
   </div>
   <div class="stage"><img id="feed" alt="live camera">
     <div id="msg" class="msg" style="display:none">Waiting for the camera service…</div></div>
@@ -65,7 +66,8 @@ async function poll(){
     const s=await (await fetch('/status',{cache:'no-store'})).json();
     document.getElementById('device').textContent=s.device||'';
     const st=document.getElementById('state');
-    if(s.recording){st.className='pill rec';st.textContent='● REC '+s.recording_s.toFixed(0)+' s';}
+    if(s.calibrating){st.className='pill watch';st.textContent='lens calibration';}
+    else if(s.recording){st.className='pill rec';st.textContent='● REC '+s.recording_s.toFixed(0)+' s';}
     else{st.className='pill watch';st.textContent=s.state||'watching';}
     document.getElementById('motion').textContent=
       s.motion==null?'':'motion '+(100*s.motion).toFixed(1)+'%';
@@ -84,10 +86,22 @@ class Preview:
     """Latest annotated frame plus status, served over HTTP."""
 
     def __init__(self, *, host: str = "127.0.0.1", port: int = 8080, fps: float = 8.0,
-                 width: int = 960, status: Optional[Callable[[], dict]] = None):
+                 width: int = 960, status: Optional[Callable[[], dict]] = None,
+                 get_routes: Optional[dict] = None, post_routes: Optional[dict] = None,
+                 allow_remote_changes: bool = False):
         self.fps = float(fps)
         self.width = int(width)
         self._status_fn = status or (lambda: {})
+        # Extra pages: path -> fn() -> (status, content type, body), and for
+        # POST, fn(json body) -> (status, content type, body). Requests that
+        # change something are only taken from the device itself unless
+        # allowed: the view may be opened to the network to aim a camera, and
+        # that should not let anyone on the network recalibrate it.
+        self._get_routes = dict(get_routes or {})
+        self._post_routes = dict(post_routes or {})
+        self._allow_remote_changes = allow_remote_changes
+        #: The most recent full-size camera frame (a reference, not a copy).
+        self.latest: Optional[np.ndarray] = None
         self._jpeg: Optional[bytes] = None
         self._cond = threading.Condition()
         self._last_encode = 0.0
@@ -102,15 +116,17 @@ class Preview:
 
     # -- fed by the camera loop ----------------------------------------------
     def offer(self, image: np.ndarray, *, recording_s: Optional[float] = None,
-              motion: Optional[float] = None) -> None:
+              motion: Optional[float] = None, banner: Optional[str] = None,
+              draw: Optional[Callable[[np.ndarray, float], None]] = None) -> None:
         """Called for every camera frame; encodes only a few per second."""
+        self.latest = image
         now = time.monotonic()
         # Nobody watching: no work at all. Otherwise at most `fps` encodes.
         if (self._viewers == 0 and self._jpeg is not None) or \
                 now - self._last_encode < 1.0 / self.fps:
             return
         self._last_encode = now
-        jpeg = _annotate_and_encode(image, self.width, recording_s, motion)
+        jpeg = _annotate_and_encode(image, self.width, recording_s, motion, banner, draw)
         with self._cond:
             self._jpeg = jpeg
             self._cond.notify_all()
@@ -140,7 +156,26 @@ class Preview:
                     return self._send(200, "image/jpeg", preview._jpeg)
                 if path == "/stream":
                     return self._stream()
+                if path in preview._get_routes:
+                    return self._send(*preview._get_routes[path]())
                 self._send(404, "text/plain", b"not found")
+
+            def do_POST(self):  # noqa: N802
+                path = self.path.split("?")[0]
+                if path not in preview._post_routes:
+                    return self._send(404, "text/plain", b"not found")
+                if not (preview._allow_remote_changes or _is_local(self.client_address[0])):
+                    return self._send(403, "application/json", json.dumps(
+                        {"ok": False, "message": "calibration can only be changed from the "
+                         "device itself (or set preview.allow_remote_changes)"}).encode())
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 1_000_000:
+                    return self._send(413, "text/plain", b"too large")
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                except ValueError:
+                    return self._send(400, "text/plain", b"not JSON")
+                self._send(*preview._post_routes[path](body))
 
             def _send(self, status, ctype, body):
                 self.send_response(status)
@@ -179,16 +214,29 @@ class Preview:
         return Handler
 
 
+def _is_local(address: str) -> bool:
+    return address in ("127.0.0.1", "::1") or address.startswith("::ffff:127.")
+
+
 def _annotate_and_encode(image: np.ndarray, width: int, recording_s: Optional[float],
-                         motion: Optional[float]) -> bytes:
+                         motion: Optional[float], banner: Optional[str] = None,
+                         draw: Optional[Callable[[np.ndarray, float], None]] = None) -> bytes:
     import cv2
 
     h, w = image.shape[:2]
+    scale = 1.0
     if w > width:
-        image = cv2.resize(image, (width, int(round(h * width / w))),
+        scale = width / w
+        image = cv2.resize(image, (width, int(round(h * scale))),
                            interpolation=cv2.INTER_AREA)
     else:
         image = image.copy()
+    if draw is not None:
+        draw(image, scale)
+    if banner:
+        cv2.rectangle(image, (0, 0), (image.shape[1], 34), (20, 38, 45), -1)
+        cv2.putText(image, banner, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (230, 240, 240), 1, cv2.LINE_AA)
     if recording_s is not None:
         cv2.rectangle(image, (0, 0), (image.shape[1] - 1, image.shape[0] - 1),
                       (24, 35, 180), 6)

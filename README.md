@@ -54,6 +54,18 @@ expander down.
 Pages: **Analyse a walk**, **Trends**, **People**, **Calibration** (only needed
 for gait speed in m/s — everything else is scale-free), and **Limitations**.
 
+### Camera setup: one line, or the whole floor
+
+**Camera setup** offers two ways to get walking speed in m/s. The coverage
+length (tape at the picture's edges) is quick but only right on the taped
+line. **Four floor marks** at the corners of a rectangle fix the whole floor
+plane, so speed is measured from the feet wherever the person walks: use them
+in hallways. A 0.5 m grid is drawn back onto your picture as the marks are
+placed; it should lie flat on the floor. Lens correction for wide-angle
+cameras lives in the library (`gaitscreen.calibration.lens`) and is set up on
+the Raspberry Pi device (`edge/README.md`); phone cameras correct their own
+lens.
+
 ### Recognising who walked
 
 Leave the name blank when analysing and the tool **suggests** who it was; a
@@ -312,7 +324,8 @@ src/gaitscreen/            the analysis library — no UI code
   features/                  the six metrics, joint angles, session orchestration
   flagging/                  absolute thresholds, personal baselines, trend rules
   quality/                   quality score, speed feasibility, assistive-device proxy
-  calibration/               scale/homography model, point picking, drift check
+  calibration/               scale/homography model, floor marks, lens correction,
+                             point picking, drift check
   identity/                  walk signatures, face embeddings, candidate ranking
   storage/                   SQLite schema, repository, per-session artifacts
   reporting/charts.py        figures, shared by the app and the CLI

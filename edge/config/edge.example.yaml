@@ -50,5 +50,6 @@ preview:
   enabled: true
   host: 127.0.0.1
   port: 8080
+  allow_remote_changes: false # calibration (/calibrate) only from the device itself
 
 analysis_overrides: {}

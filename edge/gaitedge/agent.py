@@ -59,6 +59,13 @@ class Agent:
         self._clip_started: Optional[float] = None
         self._motion: Optional[float] = None
         self._last_result: Optional[str] = None
+        #: Camera picture size, known once the first frame arrives.
+        self.frame_size: Optional[tuple[int, int]] = None
+        #: A lens calibration in progress (see calibrate_page); recording
+        #: pauses while it runs.
+        self.lens_session = None
+        self.lens_result: Optional[dict] = None
+        self._reset_trigger = False
 
     # -- service -------------------------------------------------------------
     def run(self, max_clips: Optional[int] = None) -> int:
@@ -102,17 +109,39 @@ class Agent:
         s = self.settings
         if not s["preview.enabled"]:
             return
+        from . import calibrate_page
         from .preview import Preview
 
+        get_routes, post_routes = calibrate_page.routes(self)
         try:
             self._preview = Preview(host=str(s["preview.host"]), port=int(s["preview.port"]),
                                     fps=float(s["preview.fps"]), width=int(s["preview.width"]),
-                                    status=self._live_status)
+                                    status=self._live_status, get_routes=get_routes,
+                                    post_routes=post_routes,
+                                    allow_remote_changes=bool(s["preview.allow_remote_changes"]))
         except OSError as exc:
             # The view is a convenience; a taken port must not stop recording.
             log.warning("live view not started on port %s: %s", s["preview.port"], exc)
             return
         log.info("live view at http://%s:%d/", s["preview.host"], self._preview.port)
+
+    def preview_frame(self):
+        return self._preview.latest if self._preview is not None else None
+
+    def start_lens_session(self, pattern) -> None:
+        from .lens_session import LensSession
+
+        w, h = self.frame_size
+        self.lens_session = LensSession(w, h, pattern)
+        self.lens_result = None
+        log.info("lens calibration started; recording paused")
+
+    def end_lens_session(self) -> None:
+        if self.lens_session is not None:
+            self.lens_session = None
+            # The motion model learned a board being waved about; start afresh.
+            self._reset_trigger = True
+            log.info("lens calibration ended; recording resumed")
 
     def _live_status(self) -> dict:
         recording_s = (time.monotonic() - self._clip_started
@@ -120,7 +149,8 @@ class Agent:
         return {"device": self.settings.device_id, "state": self._status.get("state"),
                 "recording": recording_s is not None,
                 "recording_s": recording_s or 0.0, "motion": self._motion,
-                "queue": self.spool.counts(), "last_result": self._last_result}
+                "queue": self.spool.counts(), "last_result": self._last_result,
+                "calibrating": self.lens_session is not None}
 
     def _drain(self, timeout_s: float = 3600.0) -> None:
         """Wait until nothing is waiting to be processed or sent."""
@@ -169,6 +199,25 @@ class Agent:
             for image, t in source.frames():
                 if self.stop.is_set():
                     break
+                if self.frame_size is None:
+                    self.frame_size = (int(image.shape[1]), int(image.shape[0]))
+                session = self.lens_session
+                if session is not None:
+                    if writer is not None:
+                        self._close_clip(job, writer, "lens calibration started")
+                        writer, job = None, None
+                    session.offer(image)
+                    if self._preview is not None:
+                        status = session.status()
+                        self._preview.offer(
+                            image, banner=f"LENS CALIBRATION  {status['views']} views, "
+                                          f"{status['coverage']:.0%} covered - {status['hint']}",
+                            draw=lambda img, scale, c=session.last_corners: _draw_board(
+                                img, c, scale))
+                    continue
+                if self._reset_trigger:
+                    trigger = make_trigger(s, float(s["camera.fps"]))
+                    self._reset_trigger = False
                 event = trigger.feed(image, t)
                 self._motion = getattr(trigger, "last_moving_frac", None)
                 if self._preview is not None:
@@ -385,6 +434,12 @@ class Agent:
             path.write_text(json.dumps(self._status), encoding="utf-8")
         except OSError:
             pass
+
+
+def _draw_board(image, corners, scale) -> None:
+    from .lens_session import draw_board
+
+    draw_board(image, corners, scale)
 
 
 def record_once(settings: Settings, *, seconds: float) -> Optional[Job]:
