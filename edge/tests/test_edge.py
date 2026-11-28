@@ -459,3 +459,94 @@ def test_command_line_loads_and_writes_a_board(tmp_path, settings_factory):
     from gaitscreen.calibration.lens import find_board
     assert find_board(cv2.resize(board, None, fx=0.25, fy=0.25), (9, 6)) is not None
     assert cli.main(["--config", str(config), "status"]) == 0
+
+
+def test_walks_page_lists_queue_shows_results_and_guards_replay(settings_factory):
+    import urllib.error
+    import urllib.request
+
+    from gaitedge import walks_page
+    from gaitedge.agent import Agent
+    from gaitedge.preview import Preview
+
+    s = settings_factory()
+    agent = Agent(s)
+    done = agent.spool.new_job("test-device", duration_s=20.0)
+    done.data.update(analysis_s=40.0, summary={"is_walk": True, "headline": "Typical walk",
+                                               "tone": "good", "quality_score": 0.9,
+                                               "strides_valid": 12})
+    done.save()
+    (done.dir / "result.json").write_text(json.dumps({
+        "summary": done.data["summary"], "metrics": {"gait_speed_mps": 1.1, "cadence_spm": 104},
+        "cards": [{"name": "Walking speed", "status": "good", "value": "1.10 m/s"}],
+        "identity": {"faces": [{"embedding": [0.1] * 128, "score": 0.9, "size_px": 80, "t": 1.0}]},
+        "events": [{"t": 1.0, "kind": "heel_strike", "side": "left"}]}))
+    (done.dir / "overlay.mp4").write_bytes(bytes(range(256)) * 4)
+    agent.spool.move(done, "done", "analysed on device")
+    waiting = agent.spool.new_job("test-device", duration_s=30.0)
+    agent.spool.move(waiting, "pending", "recorded")
+    agent.discarded.append({"id": "x", "headline": "No walk", "duration_s": 5.0})
+
+    get, prefix = walks_page.routes(agent)
+    preview = Preview(port=0, get_routes=get, prefix_routes=prefix)
+    base = f"http://127.0.0.1:{preview.port}"
+    try:
+        assert b"Walks" in urllib.request.urlopen(base + "/walks").read()
+        listing = json.loads(urllib.request.urlopen(base + "/walks/list").read())
+        assert listing["counts"]["done"] == 1 and listing["counts"]["pending"] == 1
+        assert listing["analysis_ratio"] == 2.0           # 40 s of work for 20 s of video
+        assert listing["backlog_s"] == 60                 # the waiting 30 s walk
+        row = next(j for j in listing["jobs"] if j["state"] == "done")
+        assert row["metrics"]["cadence_spm"] == 104 and row["faces"] == 1
+        assert listing["discarded"][0]["headline"] == "No walk"
+
+        detail = json.loads(urllib.request.urlopen(base + f"/walks/job/{done.id}").read())
+        assert detail["result"]["cards"][0]["value"] == "1.10 m/s"
+        assert "embedding" not in detail["result"]["identity"]["faces"][0]
+        assert detail["overlay_url"] and detail["media_allowed"]
+
+        ranged = urllib.request.urlopen(urllib.request.Request(
+            base + detail["overlay_url"], headers={"Range": "bytes=10-19"}))
+        assert ranged.status == 206 and ranged.read() == bytes(range(10, 20))
+        assert ranged.headers["Content-Range"] == "bytes 10-19/1024"
+
+        for bad in ("/walks/job/../../etc", "/walks/job/nope", "/walks/media/x/clip.mkv"):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(base + bad)
+            assert err.value.code == 404
+    finally:
+        preview.close()
+
+
+def test_manual_trigger_never_records_by_itself(settings_factory):
+    from gaitedge.trigger import ManualTrigger, make_trigger
+
+    trigger = make_trigger(settings_factory(trigger__mode="manual"), 60.0)
+    assert isinstance(trigger, ManualTrigger)
+    frame = np.full((360, 640, 3), 0, np.uint8)
+    for i in range(600):   # ten seconds of a scene that changes every frame
+        frame[:] = (i * 37) % 255
+        assert trigger.feed(frame, i / 60).kind == "idle"
+    assert trigger.flush() is None
+
+
+def test_recording_status_says_whether_and_why_not(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory(trigger__mode="manual"))
+    assert agent.recording_status()["now"] == "camera off"
+    agent._camera_running = True
+    status = agent.recording_status()
+    assert status["now"] == "off" and status["enabled"] is False and status["mode"] == "manual"
+
+    agent = Agent(settings_factory())
+    agent._camera_running = True
+    assert agent.recording_status()["now"] == "watching"
+    agent._paused_for_disk = True
+    assert agent.recording_status()["now"] == "paused"
+    agent._clip_started = _time.monotonic() - 3
+    status = agent.recording_status()
+    assert status["now"] == "recording" and status["recording_s"] >= 3
+    assert "recording_status" in agent._live_status()

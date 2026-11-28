@@ -152,6 +152,21 @@ It encodes a few frames a second, and only while someone is watching.
   where people are filmed.
 * `preview.enabled: false` turns it off.
 
+**Walks** (`/walks`, linked from the live view) shows what the device holds
+and what it found, refreshed every few seconds and read straight from the
+on-disk queue:
+
+* queue counts, the walk being analysed with elapsed vs. expected time, the
+  analysis backlog (from this device's own measured speed), storage against
+  the allowance, and CPU temperature;
+* every stored walk: when, state, length, dropped frames, headline, quality,
+  valid strides, speed, cadence, analysis time;
+* one walk in detail: the measure cards, recording feedback with fixes,
+  flags, why measures are missing, history, files, the analysis log and the
+  annotated replay (the replay only on the device itself or through a tunnel,
+  as it shows a person);
+* clips discarded since the service started because no gait was measured.
+
 ## Calibrating a hallway
 
 Two separate things, both done on site from the live view's **calibrate**

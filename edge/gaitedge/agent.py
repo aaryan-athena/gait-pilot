@@ -19,6 +19,7 @@ on the device, ready to be collected or uploaded once a server exists.
 """
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
@@ -59,6 +60,14 @@ class Agent:
         self._clip_started: Optional[float] = None
         self._motion: Optional[float] = None
         self._last_result: Optional[str] = None
+        #: Clips deleted because no gait could be measured, newest last, for
+        #: the walks page (the clips themselves are gone).
+        self.discarded: collections.deque = collections.deque(maxlen=50)
+        # Recording, for the live view and walks page.
+        self._paused_for_disk = False
+        self._camera_running = False
+        self.last_recording: Optional[dict] = None
+        self.too_short = 0          # clips dropped since start: shorter than min_clip_s
         #: Camera picture size, known once the first frame arrives.
         self.frame_size: Optional[tuple[int, int]] = None
         #: A lens calibration in progress (see calibrate_page); recording
@@ -109,15 +118,17 @@ class Agent:
         s = self.settings
         if not s["preview.enabled"]:
             return
-        from . import calibrate_page
+        from . import calibrate_page, walks_page
         from .preview import Preview
 
         get_routes, post_routes = calibrate_page.routes(self)
+        walks_get, walks_prefix = walks_page.routes(self)
+        get_routes.update(walks_get)
         try:
             self._preview = Preview(host=str(s["preview.host"]), port=int(s["preview.port"]),
                                     fps=float(s["preview.fps"]), width=int(s["preview.width"]),
                                     status=self._live_status, get_routes=get_routes,
-                                    post_routes=post_routes,
+                                    post_routes=post_routes, prefix_routes=walks_prefix,
                                     allow_remote_changes=bool(s["preview.allow_remote_changes"]))
         except OSError as exc:
             # The view is a convenience; a taken port must not stop recording.
@@ -143,6 +154,41 @@ class Agent:
             self._reset_trigger = True
             log.info("lens calibration ended; recording resumed")
 
+    def recording_status(self) -> dict:
+        """Whether new walks are being recorded, and if not, why not."""
+        s = self.settings
+        mode = s["trigger.mode"]
+        recording_s = (time.monotonic() - self._clip_started
+                       if self._clip_started is not None else None)
+        if recording_s is not None:
+            now, detail = "recording", "a walk is being recorded"
+        elif not self._camera_running:
+            now, detail = "camera off", "the camera is not running"
+        elif self.lens_session is not None:
+            now, detail = "paused", "lens calibration in progress"
+        elif mode == "manual":
+            now, detail = "off", ("manual mode: nothing is recorded automatically; "
+                                  "queued walks are still analysed")
+        elif self._paused_for_disk:
+            now, detail = "paused", ("the storage allowance is full of walks not yet "
+                                     "uploaded; recording resumes when there is room")
+        elif mode == "continuous":
+            now, detail = "watching", "continuous mode: fixed-length clips back to back"
+        else:
+            now, detail = "watching", "waiting for someone to walk through"
+        return {
+            "mode": mode, "enabled": mode != "manual", "now": now, "detail": detail,
+            "recording_s": round(recording_s, 1) if recording_s is not None else None,
+            "job": self._status.get("job") if recording_s is not None else None,
+            "motion": self._motion,
+            "last": self.last_recording,
+            "clips_since_start": self.clips, "too_short_since_start": self.too_short,
+            "settings": {k: s[f"trigger.{k}"] for k in ("stop_after_s", "min_clip_s",
+                                                         "max_clip_s")},
+            "camera": {"width": s["camera.width"], "height": s["camera.height"],
+                       "fps": s["camera.fps"], "sensor_mode": s["camera.sensor_mode"]},
+        }
+
     def _live_status(self) -> dict:
         recording_s = (time.monotonic() - self._clip_started
                        if self._clip_started is not None else None)
@@ -150,7 +196,8 @@ class Agent:
                 "recording": recording_s is not None,
                 "recording_s": recording_s or 0.0, "motion": self._motion,
                 "queue": self.spool.counts(), "last_result": self._last_result,
-                "calibrating": self.lens_session is not None}
+                "calibrating": self.lens_session is not None,
+                "recording_status": self.recording_status()}
 
     def _drain(self, timeout_s: float = 3600.0) -> None:
         """Wait until nothing is waiting to be processed or sent."""
@@ -194,7 +241,8 @@ class Agent:
         trigger = make_trigger(s, float(s["camera.fps"]))
         writer: Optional[BackgroundWriter] = None
         job: Optional[Job] = None
-        paused_for_disk = False
+        self._paused_for_disk = False
+        self._camera_running = True
         try:
             for image, t in source.frames():
                 if self.stop.is_set():
@@ -226,12 +274,12 @@ class Agent:
                         if self._clip_started is not None else None))
                 if event.kind == "start":
                     if self.spool.full(float(s["storage.max_disk_gb"])):
-                        if not paused_for_disk:
+                        if not self._paused_for_disk:
                             log.error("disk allowance full of undelivered walks; "
                                       "not recording until some are uploaded")
-                            paused_for_disk = True
+                            self._paused_for_disk = True
                         continue
-                    paused_for_disk = False
+                    self._paused_for_disk = False
                     job, writer = self._open_clip(source, event.reason)
                 if writer is not None:
                     for frame, ft in event.frames:
@@ -248,6 +296,7 @@ class Agent:
                 writer, job = None, None
                 self.clips += 1
         finally:
+            self._camera_running = False
             if writer is not None:
                 self._close_clip(job, writer, "shutdown")
             source.close()
@@ -274,8 +323,13 @@ class Agent:
             duration = writer.writer.duration_s
             job.data.update(duration_s=round(duration, 2), frames=writer.writer.frames,
                             dropped_frames=writer.dropped)
+            self.last_recording = {"id": job.id, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                   "duration_s": round(duration, 1), "reason": reason,
+                                   "kept": True}
             if duration < float(self.settings["trigger.min_clip_s"]):
                 log.info("discarding %s: %.1f s is too short to be a walk", job.id, duration)
+                self.last_recording["kept"] = False
+                self.too_short += 1
                 shutil.rmtree(job.dir, ignore_errors=True)
                 return
             if writer.dropped:
@@ -333,6 +387,12 @@ class Agent:
         if not result["summary"]["is_walk"]:
             log.info("%s: no measurable walk (%s); discarded", job.id,
                      result["summary"]["headline"])
+            self.discarded.append({
+                "id": job.id, "created_at": job.data.get("created_at"),
+                "duration_s": job.data.get("duration_s"),
+                "headline": result["summary"]["headline"],
+                "analysis_s": job.data["analysis_s"],
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
             shutil.rmtree(job.dir, ignore_errors=True)
             return
         log.info("%s analysed in %.0f s: %s", job.id, job.data["analysis_s"],
