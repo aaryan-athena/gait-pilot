@@ -52,6 +52,14 @@ landmarks:
   # MediaPipe `visibility` is not a calibrated probability; treat as a soft
   # score. Samples below this are marked invalid and interpolated over.
   visibility_threshold: 0.5
+  # If that threshold leaves no usable stride at all, retry once at this
+  # lower threshold. Loose clothing, occlusion and a small subject can put
+  # real ankles between 0.3 and 0.5; the retry is accepted only if it finds
+  # strides and the person-coherence gate still passes, so normal walks keep
+  # the stricter, already-tested path. A recovered walk is low-confidence
+  # and excluded from baselines until retried walks have been compared with
+  # normal-threshold walks.
+  retry_visibility_threshold: 0.3
   # Gaps longer than this are NOT interpolated; the series is split into
   # separate analysis segments instead.
   max_interpolation_gap_frames: 6
@@ -85,6 +93,14 @@ segmentation:
   # strides. Gating on max_stride_time instead would demand 2.5s of
   # unbroken tracking to measure a 0.9s stride.
   min_segment_strides: 2.0
+  # Separated segments may be different people entering during the recorder
+  # cooldown. By default measure only the segment with most valid strides.
+  # Enable only for controlled same-person return-pass testing.
+  combine_separated_segments: false
+  # Brief gaps merge unless body proportions clearly differ. Long gaps
+  # stay separate: another walker is more likely than a return pass.
+  segment_merge_gap_s: 1.5
+  segment_different_distance: 2.0
   peak_prominence_frac: 0.15 # of signal range
   # Toe-off detection. foot_contact measures the end of ground contact from
   # foot speed; zeni infers it from the toe's anterior minimum, which is badly
@@ -163,6 +179,19 @@ speed:
   # Use only the middle portion of a pass (steady state).
   steady_state_trim_frac: 0.15
 
+walk_zone:
+  # When four floor marks are saved, they define the trusted measurement
+  # rectangle. A stride counts only when all three footfalls (same foot,
+  # opposite foot, same foot) land inside it. Very short rectangles may use
+  # the labelled hip-midpoint fallback; those results are kept out of
+  # strict-rule baselines by the measurement hash.
+  enabled: true
+  boundary_rule: auto        # auto | strict | hip_midpoint
+  short_rectangle_m: 2.0
+  depth_margin_m: 0.0
+  extension_stride_m: 0.7    # trigger-only extension at each end
+  body_height_margin_frac: 0.15
+
 features:
   # Stride-time CV is unstable below this many strides; reported as null +
   # low-confidence rather than as a misleadingly precise number.
@@ -182,11 +211,11 @@ quality:
     valid_cycle_count: 0.30
     frame_rate: 0.15
     detection_rate: 0.10
-    assistive_device: 0.10
   target_cycle_count: 10
   # MediaPipe cannot see a cane or walker -- it detects bodies, not objects.
-  # `assistive_device` in session metadata is the authoritative signal; this
-  # arm-swing heuristic is advisory only and may only LOWER confidence.
+  # Device use changes gait, not recording quality, so it is recorded and
+  # used to separate baselines, never scored. Heuristic detection is only
+  # "possible" until staff confirm it.
   assistive_device_heuristic:
     enabled: true
     # Reciprocal arm swing is suppressed and asymmetric when a cane is used.
@@ -231,6 +260,58 @@ diagnostics:
   # features.min_strides_for_cv but expressed as recording advice.
   min_strides_target: 10
   target_fps: 50
+  # A pose model will sometimes invent a body on furniture, especially while
+  # the camera moves. No single weak signal proves that happened: a real
+  # person may enter late, be partly out of frame, or be filmed handheld.
+  # Anatomy is therefore the first question. A body whose joints stay in
+  # upright order with human proportions is not rejected merely because the
+  # recording is short, shaky or partly occluded; those problems already make
+  # it low-confidence or unmeasurable. A body with impossible ordering or
+  # proportions is rejected even when detection looks clean, as a still empty
+  # room can produce. Ambiguous anatomy needs several independent failures.
+  # This cannot distinguish a real walker from a sufficiently clear walker on
+  # a television, poster or mirror; that needs scene context, not pose alone.
+  person_gate:
+    # Recording-level failures. These are weak evidence on their own because
+    # motion-triggered clips include pre-roll and a still tail.
+    min_detection_rate: 0.60
+    min_fully_visible_frac: 0.60
+    min_subject_height_frac: 0.10
+    max_identity_jumps: 1
+    max_camera_shake_frac: 0.10
+    min_failed_checks: 3
+    min_anatomy_frames: 10
+    # Coherent band: anatomy inside all of these is trusted as a real body,
+    # even when the recording-level checks above fail.
+    coherent_order_frac: 0.80
+    coherent_min_height_leg_ratio: 1.35
+    coherent_max_height_leg_ratio: 2.60
+    coherent_min_trunk_leg_ratio: 0.35
+    coherent_max_trunk_leg_ratio: 1.05
+    coherent_max_ankle_separation_leg: 1.50
+    max_identity_jumps_coherent: 3
+    # Failed band: outside any of these is one anatomy failure. Two anatomy
+    # failures reject the clip even if detection looks clean.
+    incoherent_order_frac: 0.50
+    failed_min_height_leg_ratio: 1.0
+    failed_max_height_leg_ratio: 3.2
+    failed_min_trunk_leg_ratio: 0.20
+    failed_max_trunk_leg_ratio: 1.25
+    failed_max_ankle_separation_leg: 1.80
+    max_height_iqr_ratio: 0.65
+    max_leg_iqr_ratio: 0.45
+    # Impossible band: either one rejects the clip by itself.
+    impossible_order_frac: 0.25
+    impossible_height_leg_ratio: 0.50
+    # Motion checks, applied when gait cycles were reported.
+    motion_min_ankle_separation_iqr_leg: 0.04
+    motion_min_hip_travel_leg_lengths: 0.30
+    motion_min_size_change: 0.10
+    min_cycles_for_motion_checks: 4
+    min_longest_detected_s_for_cycles: 0.80
+    # Brief camera drops do not break a pose track; sparse detections still do.
+    max_detected_gap_s: 0.10
+    max_event_disagreement_frac: 0.40
 
 flagging:
   # --- Absolute thresholds (ILLUSTRATIVE -- review before deployment) ---

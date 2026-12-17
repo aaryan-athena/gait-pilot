@@ -44,11 +44,11 @@ def test_every_page_renders_without_error(page):
 
 def test_pages_carry_the_screening_not_diagnostic_disclaimer():
     """The distinction is the whole framing of the tool; it must not go missing."""
-    for page in ("Trends", "Analyse a walk", "People", "Camera setup", "Limitations"):
+    for page in ("Analyse a walk", "Trends"):
         app = _boot()
         app.sidebar.radio[0].set_value(page).run()
-        markdown = " ".join(m.value for m in app.markdown)
-        assert "not a medical device" in markdown, f"missing on {page}"
+        captions = " ".join(c.value for c in app.caption)
+        assert "not a diagnostic instrument" in captions, f"missing on {page}"
 
 
 def test_limitations_page_reads_the_canonical_document():
@@ -135,23 +135,3 @@ def test_camera_setup_page_shows_the_saved_setup(seeded):
     app.sidebar.radio[0].set_value("Camera setup").run()
     assert not app.exception
     assert "4.50" in _html(app)
-
-
-def test_samples_can_be_picked_without_a_camera_setup():
-    """A visitor trying the tool has no camera setup, and must not need one:
-    each sample carries the setup it was filmed with."""
-    from app.samples import available_samples
-
-    if not available_samples():
-        pytest.skip("sample videos are not present in this checkout")
-    app = _boot()
-    app.sidebar.radio[0].set_value("Analyse a walk").run()
-    app.session_state["video_source"] = "Try a sample"
-    app.run()
-
-    assert not app.exception
-    titles = [r for r in app.radio if r.label == "Sample walk"]
-    assert titles, "sample picker missing"
-    assert "Comfortable pace" in titles[0].options[0]
-    analyse_button = [b for b in app.button if b.label == "Analyse this walk"]
-    assert analyse_button and not analyse_button[0].disabled

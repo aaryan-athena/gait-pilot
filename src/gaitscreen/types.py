@@ -265,6 +265,11 @@ class GaitCycle:
     contra_toe_off_t: Optional[float] = None
     contra_heel_strike_t: Optional[float] = None
     ipsi_toe_off_t: Optional[float] = None
+    #: Walk-zone audit fields. Positions are transient analysis data and are
+    #: not written to result.json; only counts and reasons are reported.
+    footfall_floor_m: list[tuple[float, float]] = field(default_factory=list)
+    ankle_fallback: bool = False
+    walk_zone_reason: Optional[str] = None
 
     @property
     def duration_s(self) -> float:
@@ -300,6 +305,9 @@ class QualityReport:
     notes: list[str] = field(default_factory=list)
     assistive_device: Optional[str] = None
     assistive_device_source: Optional[str] = None  # "metadata" | "heuristic"
+    low_confidence_reason: Optional[str] = None
+    baseline_eligible: bool = True
+    baseline_ineligible_reason: Optional[str] = None
 
 
 # --------------------------------------------------------------------------
@@ -360,7 +368,7 @@ class Flag:
 
     code: str
     metric: str
-    severity: Literal["moderate", "high"]
+    severity: Literal["info", "moderate", "high"]
     trigger: Literal["absolute", "trend", "quality"]
     message: str
     detail: dict[str, float | str | None] = field(default_factory=dict)

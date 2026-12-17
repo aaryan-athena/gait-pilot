@@ -13,7 +13,8 @@ import pandas as pd
 import streamlit as st
 
 from app import ui
-from app.shared import METRIC_DISPLAY, current_setup, list_people, open_repository
+from app.shared import (METRIC_DISPLAY, current_setup, disclaimer, list_people,
+                        open_repository)
 from gaitscreen.config import Config
 from gaitscreen.flagging.baseline import compute as compute_baseline
 from gaitscreen.reporting import charts
@@ -32,8 +33,9 @@ def render(cfg: Config) -> None:
     ui.hero(
         "Walking trends",
         "How each person's walking is changing over time, and anything worth a "
-        "closer look.",
+        "closer look. Pick a person to see their summary.",
     )
+    disclaimer()
 
     repository = open_repository(cfg)
     people = list_people(repository)
@@ -46,9 +48,10 @@ def render(cfg: Config) -> None:
     if st.session_state.get("trends_person") not in people:
         st.session_state.pop("trends_person", None)
 
-    picker, window, _ = st.columns([1.1, 1.1, 1])
+    picker, _ = st.columns([1, 2])
     with picker:
-        user_id = st.selectbox("Person", people, key="trends_person")
+        user_id = st.selectbox("Person", people, key="trends_person",
+                               help=f"{len(people)} people have saved walks.")
 
     history = repository.sessions_for_user(user_id)
     if history.empty:
@@ -60,7 +63,8 @@ def render(cfg: Config) -> None:
 
     history = _one_camera_angle(history)
     if len(history) > 1:
-        with window:
+        slider, _ = st.columns([1, 2])
+        with slider:
             n_choice = st.slider(
                 "Walks to include", min_value=1, max_value=len(history),
                 value=min(10, len(history)),
@@ -75,12 +79,10 @@ def render(cfg: Config) -> None:
     ui.banner(summary.headline, summary.sub_headline, tone=summary.tone)
     _overview_tiles(summary)
     _latest_walk(summary)
-    _concerns(summary)
+    _concerns(summary, user_id)
     _charts(cfg, history, flags)
     _session_log(history, flags)
-    if st.session_state.get("show_technical", False):
-        _technical_tables(history, flags)
-        _render_recording_history(history)
+    _render_recording_history(history)
 
 
 # --------------------------------------------------------------------------
@@ -126,9 +128,9 @@ def _overview_tiles(summary) -> None:
         ui.tile("Latest walk", _pretty_date(summary.last_date),
                 sub=f"first on {_pretty_date(summary.first_date)}"),
         ui.tile("Concerns now", str(len(active)), sub=concern_sub, tone=concern_tone),
-    ] + ([ui.tile("Lower-quality recordings", str(summary.n_low_confidence),
-                  sub="left out of the usual range")]
-         if summary.n_low_confidence else []))
+        ui.tile("Lower-quality recordings", str(summary.n_low_confidence),
+                sub="left out of the usual range"),
+    ])
     for note in summary.notes:
         st.caption(f":material/info: {note}")
 
@@ -155,7 +157,7 @@ def _latest_walk(summary) -> None:
     ui.tiles(items)
 
 
-def _concerns(summary) -> None:
+def _concerns(summary, user_id: str) -> None:
     ui.section("Concerns",
                "Raised by the screening rules on saved walks. A concern is a prompt "
                "to look more closely, not a diagnosis.")
@@ -167,7 +169,10 @@ def _concerns(summary) -> None:
     for concern in active:
         _concern_card(concern, summary.n_sessions, muted=False)
 
-    if summary.recording_issues:
+    # Sample personas are staged demo data whose walks are metronome-paced
+    # practice recordings, so the recurring-problem advice is noise for them.
+    # Real profiles keep the banner.
+    if summary.recording_issues and not user_id.endswith("(Sample)"):
         problems = "; ".join(f"{title} ({n} of {summary.n_sessions} walks)"
                              for title, n in summary.recording_issues)
         ui.banner("A recurring recording problem may be affecting these numbers",
@@ -306,9 +311,6 @@ def _session_log(history: pd.DataFrame, flags: dict) -> None:
         min_value=0.0, max_value=1.0, format="%.2f")
     st.dataframe(table, hide_index=True, width="stretch", column_config=config)
 
-
-def _technical_tables(history: pd.DataFrame, flags: dict) -> None:
-    """Raw flag and session tables, for testers. Off the default view."""
     with st.expander("All flags raised", icon=":material/flag:"):
         rows = []
         for _, row in history.iterrows():

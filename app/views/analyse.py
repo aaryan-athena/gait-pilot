@@ -15,12 +15,12 @@ import pandas as pd
 import streamlit as st
 
 from app import identify, ui
-from app.samples import (Sample, available_samples, cached_extraction,
-                         cached_overlay, get_sample, sample_setup)
 from app.shared import (PROJECT_ROOT, VIDEO_TYPES, bullet_list, current_setup,
-                        open_repository, render_flags, render_metrics,
+                        disclaimer, open_repository, render_flags, render_metrics,
                         render_recording_feedback,
                         render_recording_measurements, safe_user_id, save_upload)
+from app.samples import (Sample, available_samples, cached_extraction,
+                         cached_overlay, get_sample, sample_setup)
 from app.widgets_plain import (render_annotated_video, render_plain_cards,
                                render_verdict)
 from gaitscreen.calibration.model import CalibrationError
@@ -93,9 +93,12 @@ these applied to your clip and what to change.
 def render(cfg: Config) -> None:
     ui.hero(
         "Analyse a walk",
-        "Upload a side-on video, or try a sample, to see walking speed, rhythm "
-        "and evenness, with the tracking drawn over the video.",
+        "Upload a side-on video of someone walking across the frame, or try a "
+        "built-in sample. The tool "
+        "tracks their steps and reports walking speed, rhythm and evenness, with "
+        "the tracking drawn over the video so you can check it.",
     )
+    disclaimer()
 
     # Lock the inputs during analysis: uploading mid-run orphans the progress
     # bar. The user waits for completion, then uploads.
@@ -103,17 +106,18 @@ def render(cfg: Config) -> None:
               or st.session_state.get("analysis_phase") in (2, 3))
     setup = current_setup(cfg)
 
+    _camera_step(cfg, setup, locked)
     sample_mode = _source_picker(locked) == SOURCE_SAMPLE
-    if not sample_mode:
-        _camera_step(cfg, setup, locked)
-    settings, uploaded = _walk_step(setup, locked, sample_mode)
+    settings, uploaded, sample = _walk_step(setup, locked, sample_mode)
 
     # If the chosen video differs from the one that was analysed, the
     # displayed results are stale. Clear them immediately.
-    uploaded_key = _source_key(uploaded)
+    # Key = name + size for an upload (file_id is not reliable across
+    # uploads); the sample's key for a sample.
+    source_key = _source_key(sample if sample is not None else uploaded)
     analyzed_key = st.session_state.get("_analyzed_file_key")
-    if uploaded_key is not None and st.session_state.get("result") is not None:
-        if analyzed_key is not None and uploaded_key != analyzed_key:
+    if source_key is not None and st.session_state.get("result") is not None:
+        if analyzed_key is not None and source_key != analyzed_key:
             st.session_state["result"] = None
             st.session_state["overlay"] = None
 
@@ -133,7 +137,9 @@ def render(cfg: Config) -> None:
     # Phase 3: start the blocking analysis. Frontend already shows cleared UI.
     if st.session_state.get("analysis_phase") == 3:
         st.session_state["analysis_phase"] = None
-        if uploaded is not None:
+        if sample is not None:
+            _run_sample(cfg, sample, settings)
+        elif uploaded is not None:
             _run(cfg, uploaded, settings, setup)
         st.rerun()
         return
@@ -164,11 +170,11 @@ def render(cfg: Config) -> None:
             st.rerun()
         return
 
-    if uploaded is None:
+    if uploaded is None and sample is None:
         return
 
     if st.button("Analyse this walk", type="primary", icon=":material/play_arrow:",
-                 disabled=setup is None and not sample_mode):
+                 disabled=(setup is None and sample is None)):
         # Clear old results immediately so the pane doesn't show stale metrics
         # while the new analysis runs.
         st.session_state["result"] = None
@@ -277,75 +283,64 @@ def _source_key(source) -> str | None:
     return f"{source.name}_{source.size}"
 
 
-def _person_and_date(locked: bool):
-    details = st.columns(2)
-    with details[0]:
-        person = st.text_input(
-            "Person name", key="person_name", placeholder="e.g. Bob, or leave blank",
-            disabled=locked,
-            help="Used to group this person's walks into a trend. Leave it blank "
-                 "to have the person suggested after the analysis, from their face "
-                 "or the way they are built and walk.",
-        )
-    with details[1]:
-        # Seeded through session state rather than value=: the key is kept
-        # alive across pages (see main.py), and Streamlit warns when a widget
-        # gets both.
-        st.session_state.setdefault("session_date", _local_today())
-        when = st.date_input("Date of recording", key="session_date",
-                             disabled=locked)
-    return person, when
-
-
-def _walk_step(setup, locked: bool, sample_mode: bool) -> tuple[dict, object]:
-    """Who is walking, when, and the video itself (an upload or a sample)."""
-    ready = setup is not None or sample_mode
+def _walk_step(setup, locked: bool, sample_mode: bool) -> tuple[dict, object, object]:
+    """Step 2: who is walking, when, and the video itself."""
+    ready = setup is not None
     with st.container(border=True):
+        ui.step(2, "Choose the walk",
+                state="current" if (ready or sample_mode) else "todo",
+                hint="Name the person so the walk can be added to their trend.")
+        details = st.columns(2)
+        with details[0]:
+            person = st.text_input(
+                "Person name", key="person_name", placeholder="e.g. Bob, or leave blank",
+                disabled=locked,
+                help="Used to group this person's walks into a trend. Leave it blank "
+                     "to have the person suggested after the analysis, from their face "
+                     "or the way they are built and walk.",
+            )
+        with details[1]:
+            # Seeded through session state rather than value=: the key is kept
+            # alive across pages (see main.py), and Streamlit warns when a widget
+            # gets both.
+            st.session_state.setdefault("session_date", _local_today())
+            when = st.date_input("Date of recording", key="session_date",
+                                 disabled=locked)
+
+        sample = None
+        uploaded = None
         if sample_mode:
-            ui.step(1, "Pick a sample walk", state="current",
-                    hint="Filmed in a garage at a set pace. The name is only needed "
-                         "if you want to save the result to a trend.")
+            sample = _sample_picker(locked)
         else:
-            ui.step(2, "Choose the walk", state="current" if ready else "todo",
-                    hint="Name the person so the walk can be added to their trend.")
-        if sample_mode:
-            # The sample is the point here; who and when only matter for saving.
-            uploaded = _sample_picker(locked)
-            person, when = _person_and_date(locked)
-        else:
-            person, when = _person_and_date(locked)
             uploaded = st.file_uploader(
                 "Upload a side-on video (person walking across the frame)",
                 type=VIDEO_TYPES, disabled=locked or not ready,
             )
             if locked:
-                st.caption("Upload is disabled during analysis and will be "
-                           "re-enabled when it finishes.")
+                st.caption("Upload is disabled during analysis and will be re-enabled "
+                           "when it finishes.")
             elif uploaded is None:
                 st.info("Upload a video to begin." if ready else
-                        "Upload a video to begin once the camera setup above is "
-                        "saved.", icon=":material/upload:")
+                        "Upload a video to begin once the camera setup above is saved.",
+                        icon=":material/upload:")
 
-        camera_check, make_video = True, True
-        if technical_mode():
-            with st.expander("Processing options", icon=":material/tune:"):
-                camera_check = st.checkbox(
-                    "Check for camera movement", value=True, disabled=locked,
-                    help="Tracks background features to detect a panning camera. "
-                         "Slower, but a camera that follows the subject makes speed "
-                         "meaningless.",
-                )
-                make_video = st.checkbox(
-                    "Create the annotated video", value=True, disabled=locked,
-                    help="Replays the clip with the tracked skeleton and detected "
-                         "steps drawn on, so you can see what the tool saw.",
-                )
-                if make_video and not ffmpeg_available():
-                    st.caption(":orange[ffmpeg is not installed, so the annotated "
-                               "video may not play in the browser.]")
-        if not sample_mode:
-            with st.expander("How to record a walk", icon=":material/videocam:"):
-                st.markdown(RECORDING_GUIDANCE)
+        with st.expander("Processing options", icon=":material/tune:"):
+            camera_check = st.checkbox(
+                "Check for camera movement", value=True, disabled=locked,
+                help="Tracks background features to detect a panning camera. Slower, "
+                     "but a camera that follows the subject makes speed meaningless.",
+            )
+            make_video = st.checkbox(
+                "Create the annotated video", value=True, disabled=locked,
+                help="Replays the clip with the tracked skeleton and detected steps "
+                     "drawn on, so you can see what the tool saw. Adds a few seconds.",
+            )
+            if make_video and not ffmpeg_available():
+                st.caption(":orange[ffmpeg is not installed, so the annotated video may "
+                           "not play in the browser. It will still be downloadable.]")
+        with st.expander("Recording guidance: read before your first recording",
+                         icon=":material/videocam:"):
+            st.markdown(RECORDING_GUIDANCE)
 
     settings = {
         "user_id": (person or "").strip(),
@@ -356,8 +351,9 @@ def _walk_step(setup, locked: bool, sample_mode: bool) -> tuple[dict, object]:
         "notes": "",
         "camera_check": camera_check,
         "make_video": make_video,
+        "sample_mode": sample_mode,
     }
-    return settings, uploaded
+    return settings, uploaded, sample
 
 
 def _run(cfg: Config, uploaded, settings: dict, setup) -> None:
@@ -373,9 +369,6 @@ def _run(cfg: Config, uploaded, settings: dict, setup) -> None:
 
 
 def _run_inner(cfg: Config, uploaded, settings: dict, setup) -> None:
-    if isinstance(uploaded, Sample):
-        _run_sample(cfg, uploaded, settings)
-        return
     path = save_upload(uploaded, settings["user_id"])
     session_date = settings["session_date"].isoformat()
     progress = st.progress(0.0, text="Tracking the person in the video…")
@@ -417,7 +410,7 @@ def _run_inner(cfg: Config, uploaded, settings: dict, setup) -> None:
         st.session_state["result"] = result
         st.session_state["result_saved"] = False
         # Remember which file was analyzed, so a new upload clears stale results.
-        st.session_state["_analyzed_file_key"] = _source_key(uploaded)
+        st.session_state["_analyzed_file_key"] = f"{uploaded.name}_{uploaded.size}"
         st.session_state["identity"] = _identify(cfg, result, path, progress)
         st.session_state["overlay"] = (
             _render_overlay(cfg, result, progress) if settings["make_video"] else None
@@ -437,6 +430,7 @@ def _run_inner(cfg: Config, uploaded, settings: dict, setup) -> None:
 
 
 def _identify(cfg: Config, result, video_path, progress) -> dict | None:
+    """Suggest who walked: face and body/walk matching against saved people."""
     if not identify.enabled(cfg):
         return None
     st.session_state["progress_pct"] = 0.9
@@ -446,13 +440,37 @@ def _identify(cfg: Config, result, video_path, progress) -> dict | None:
 
 
 def _run_sample(cfg: Config, sample: Sample, settings: dict) -> None:
-    """Analyse a built-in sample: tracking cached, flags worked out fresh."""
-    progress = st.progress(0.0, text="Tracking the person in the video…")
+    st.session_state["analysing"] = True
+    st.session_state["progress_pct"] = 0.0
+    st.session_state["progress_text"] = "Starting…"
+    try:
+        _run_sample_inner(cfg, sample, settings)
+    finally:
+        st.session_state["analysing"] = False
+        st.session_state.pop("progress_pct", None)
+        st.session_state.pop("progress_text", None)
+
+
+def _run_sample_inner(cfg: Config, sample: Sample, settings: dict) -> None:
+    """Analyse a built-in sample: tracking cached, flags worked out fresh.
+
+    The sample brings its own camera setup, so the viewer's saved setup is
+    never used to measure it. Person and date still come from the form:
+    the flags are judged against that person's earlier walks, if any.
+    """
     session_date = settings["session_date"].isoformat()
+    progress = st.progress(0.0, text="Tracking the person in the video…")
+    repository = open_repository(cfg)
+
     try:
         setup = sample_setup(cfg)
         info = video_io.probe(sample.path, cfg)
         calibration = setup.calibration_for(info.width, info.height)
+        history = None
+        if settings["user_id"]:
+            history = repository.sessions_for_user(
+                safe_user_id(settings["user_id"]), before_date=session_date
+            )
 
         def on_frame(index: int) -> None:
             pct = min(0.9, index / max(1, info.n_frames))
@@ -465,24 +483,23 @@ def _run_sample(cfg: Config, sample: Sample, settings: dict) -> None:
             sample.key, settings["camera_check"], ALGO_VERSION, cfg, calibration,
             on_frame,
         )
-        history = open_repository(cfg).sessions_for_user(
-            safe_user_id(settings["user_id"]), before_date=session_date
-        ) if settings["user_id"] else None
         result = analyse_extraction(
-            extraction, cfg, user_id=settings["user_id"], session_date=session_date,
+            extraction, cfg,
+            user_id=settings["user_id"],
+            session_date=session_date,
+            declared_device=None if settings["device"] == "none" else settings["device"],
             history=history,
         )
         st.session_state["result"] = result
         st.session_state["result_saved"] = False
         st.session_state["_analyzed_file_key"] = _source_key(sample)
-        st.session_state["identity"] = _identify(cfg, result, sample.path, progress)
-
+        # Samples are never saved, so there is no one to suggest.
+        st.session_state["identity"] = None
         overlay = None
         if settings["make_video"]:
-            progress.progress(0.92, text="Drawing the tracking onto the video…")
             try:
-                overlay = cached_overlay(sample.key, settings["camera_check"],
-                                         ALGO_VERSION, cfg, result)
+                overlay = cached_overlay(
+                    sample.key, settings["camera_check"], ALGO_VERSION, cfg, result)
             except Exception as exc:  # noqa: BLE001
                 st.warning(f"Could not create the annotated video: {exc}")
         st.session_state["overlay"] = overlay
@@ -493,9 +510,10 @@ def _run_sample(cfg: Config, sample: Sample, settings: dict) -> None:
         print("SAMPLE ANALYSIS FAILED\n" + detail, flush=True)
         st.session_state["last_error"] = detail
         st.error(f"Analysis failed: {exc}")
+        with st.expander("Technical detail"):
+            st.code(detail)
         st.session_state["result"] = None
         st.session_state["overlay"] = None
-        st.session_state["identity"] = None
 
 
 def _render_overlay(cfg: Config, result, progress) -> dict | None:
@@ -546,9 +564,19 @@ def _render_result(cfg: Config, result, settings: dict) -> None:
     summary = summarise(
         result, cfg, include_technical=st.session_state.get("show_technical", False))
 
-    ui.section("Results", getattr(result.extraction.info.path, "name", ""))
+    ui.section("Results",
+               "Built-in sample walk" if settings.get("sample_mode")
+               else getattr(result.extraction.info.path, "name", ""))
     _headline_tiles(result)
-    _save_panel(cfg, result, settings)
+    if settings.get("sample_mode"):
+        # A sample is the same recorded walk for everyone. Saving it would put
+        # a metronome-paced practice walk into a person's trend history, where
+        # it would be read as that person's own walking.
+        st.info("This is a built-in sample walk, shown so the tool can be tried "
+                "without recording. Sample walks are not saved to a trend.",
+                icon=":material/science:")
+    else:
+        _save_panel(cfg, result, settings)
 
     if _is_coronal(result):
         # Said before the numbers, not after. Someone who filmed from the wrong
@@ -574,12 +602,10 @@ def _render_result(cfg: Config, result, settings: dict) -> None:
                "The tracked skeleton and detected steps, drawn over the video.")
     render_annotated_video(st.session_state.get("overlay"))
 
-    if not result.diagnostics.is_clean:
-        ui.section("How to improve the recording")
-        render_recording_feedback(result.diagnostics, expanded=False)
+    ui.section("How to improve the recording")
+    render_recording_feedback(result.diagnostics, expanded=False)
 
-    if technical_mode():
-        _render_technical(cfg, result)
+    _render_technical(cfg, result)
 
 
 def _headline_tiles(result) -> None:
@@ -594,11 +620,14 @@ def _headline_tiles(result) -> None:
         speed_tile = ui.tile("Walking speed", "Not measured",
                              sub=plain_unmeasured(reason), tone="watch")
     cadence = metrics.cadence_spm
+    cycles = result.analysis.cycle_summary
     quality = result.quality
     ui.tiles([
         speed_tile,
         ui.tile("Steps per minute", f"{cadence:.0f}" if cadence else "—",
                 sub="how often a step is taken"),
+        ui.tile("Usable strides", f"{cycles.get('n_valid', 0)}",
+                sub=f"of {cycles.get('n_total', 0)} detected"),
         ui.tile("Recording quality", f"{quality.score:.0%}",
                 sub=("lower quality: left out of the usual range"
                      if quality.low_confidence else "good enough to trend"),
@@ -630,8 +659,8 @@ def _save_panel(cfg: Config, result, settings: dict) -> None:
                 st.markdown(f"**Add this walk to {person}'s trend?** Only saved walks "
                             "count towards their usual range.")
             else:
-                st.markdown("**Add this walk to a trend?** Enter the person's name "
-                            "above first.")
+                st.markdown("**Add this walk to a trend?** Enter the person's name in "
+                            "step 2 above first.")
         with cols[1]:
             if st.button("Save to trend", type="primary", icon=":material/bookmark_add:",
                          disabled=not person, key="save_to_trend"):
@@ -677,10 +706,12 @@ def _confirm_person(cfg: Config, result, settings: dict, ident: dict) -> None:
     labels = {c.user_id: identify.candidate_label(c) for c in candidates}
     pick, name, button = st.columns([2, 2, 1.3], vertical_alignment="bottom")
     with pick:
-        chosen = st.selectbox("Person", choices, index=0, key=f"confirm_person_{result.session_id}",
+        chosen = st.selectbox("Person", choices, index=0,
+                              key=f"confirm_person_{result.session_id}",
                               format_func=lambda p: labels.get(p, p))
     with name:
-        new_name = st.text_input("New person's name", key=f"confirm_new_name_{result.session_id}",
+        new_name = st.text_input("New person's name",
+                                 key=f"confirm_new_name_{result.session_id}",
                                  disabled=chosen != NEW_PERSON)
     who = (new_name or "").strip() if chosen == NEW_PERSON else chosen
     with button:
@@ -690,17 +721,14 @@ def _confirm_person(cfg: Config, result, settings: dict, ident: dict) -> None:
             history = open_repository(cfg).sessions_for_user(
                 user, before_date=result.session_date)
             assigned = analyse_extraction(result.extraction, cfg, user_id=user,
-                                          session_date=result.session_date, history=history)
+                                          session_date=result.session_date,
+                                          history=history)
             st.session_state["result"] = assigned
             session_id = _save(cfg, assigned, settings["notes"])
             if session_id:
                 identify.remember(cfg, session_id, user, ident)
             st.session_state["result_saved"] = True
             st.rerun()
-
-
-def technical_mode() -> bool:
-    return bool(st.session_state.get("show_technical", False))
 
 
 def _is_coronal(result) -> bool:

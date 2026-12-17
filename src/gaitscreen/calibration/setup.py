@@ -32,6 +32,9 @@ from .model import Calibration, CalibrationError
 #: every person list by :func:`is_reserved`.
 CAMERA_SETUP_ID = "__camera_setup__"
 
+#: Database id the built-in sample videos' setups are stored under.
+SAMPLE_SETUP_ID = "__sample_setup__"
+
 #: Plausible coverage, in metres. Below the lower bound the person would cross
 #: the frame in under a stride; above the upper one they would be a few pixels
 #: tall. Either is almost certainly a typing error (centimetres, or feet).
@@ -147,18 +150,9 @@ def setup_from_calibration(calibration: Calibration) -> CameraSetup:
     )
 
 
-#: Database id the built-in sample videos' setups are stored under.
-SAMPLE_SETUP_ID = "__sample_setup__"
-
-
 def is_reserved(user_id: str) -> bool:
-    """True for database ids that are not people.
-
-    Reserved ids are wrapped in double underscores, which a person's name as
-    typed into the app never is: names pass through ``safe_user_id``, which
-    keeps underscores but nobody types a name that both starts and ends with two.
-    """
-    return bool(user_id) and user_id.startswith("__") and user_id.endswith("__")
+    """True for database ids that are not people."""
+    return user_id == CAMERA_SETUP_ID or user_id == SAMPLE_SETUP_ID
 
 
 def ensure_fixed_setup(repository, calibration_id: str, coverage_m: float,

@@ -54,21 +54,39 @@ DEFAULTS: dict[str, Any] = {
         # request (`gaitedge record`); continuous: fixed-length clips forever.
         "mode": "motion",
         "analysis_width": 160,   # motion is judged on a thumbnail this wide
-        "min_moving_frac": 0.02, # share of the thumbnail that must change
+        "min_moving_frac": 0.02, # share of the motion region (or whole
+                                 # thumbnail when no region is marked) that
+                                 # must change. A smaller region makes the
+                                 # same person a larger share, so marking a
+                                 # tight region makes the trigger more
+                                 # sensitive, not less.
+        "lighting_change_frac": 0.35, # if this much of both the region and
+                                      # the area outside it changes at once,
+                                      # it may be lighting; confirmed below
+        "lighting_brightness_jump": 10.0, # mean thumbnail brightness change
+                                          # over about 0.75 s, 0-255, that
+                                          # confirms lighting (auto-exposure
+                                          # ramps, so frame-to-frame is too
+                                          # small). Heavy change without it
+                                          # is treated as motion (close
+                                          # person or possible camera bump)
         "start_frames": 6,       # consecutive moving frames to start
-        # Stillness before a clip is closed. Long enough to hold a recording
-        # open through a turn at the end of the walkway, when the walker is
-        # out of frame for several seconds: closing there split a four-pass
-        # pilot walk into four clips of 2-4 strides each, too few for
-        # step-to-step timing. The cost is that two people passing within
-        # this time share a clip.
-        "stop_after_s": 8.0,
+        # Stillness before a clip is closed. Five seconds holds a clip
+        # through a brief pause, while a second walker usually gets a
+        # separate clip. Residents normally make one pass, so holding the
+        # clip open longer mainly risks capturing another person.
+        "stop_after_s": 5.0,
         "pre_roll_s": 1.5,       # kept from before motion started
         "min_clip_s": 4.0,       # shorter clips are discarded (passers-by)
         "max_clip_s": 90.0,      # a clip is cut here regardless
         "warmup_s": 3.0,         # ignore motion while the camera settles
+        "extension_stride_m": 0.7,  # trigger-only extension beyond floor rectangle
+        "body_height_margin_frac": 0.15,
     },
     "record": {
+        # Pilot privacy default: black out everything outside the motion
+        # region before writing the clip. Trigger still sees whole frame.
+        "blackout_outside_motion_region": True,
         "codec": "h264",         # h264 (small files) or mjpeg (light on CPU)
         "crf": 23,
         "preset": "ultrafast",
@@ -101,6 +119,8 @@ DEFAULTS: dict[str, Any] = {
         "max_disk_gb": 20.0,     # oldest finished jobs are pruned past this
         "keep_raw_after_upload": False,  # privacy: delete raw walks once safe
         "keep_days": 14,
+        "keep_non_walk": False,  # diagnosis: keep clips with no measurable
+                                 # walk, in failed, instead of deleting them
     },
     "preview": {
         # A live view at http://<host>:<port>/, opened on an attached screen
@@ -113,6 +133,25 @@ DEFAULTS: dict[str, Any] = {
         # Calibration (/calibrate) can only be changed from the device itself
         # unless this is true -- matters when host is opened to the network.
         "allow_remote_changes": False,
+    },
+    "health": {
+        "heartbeat_s": 300,       # status posted to the server/watcher
+        # Optional Healthchecks-style ping URL, e.g. https://hc-ping.com/<uuid>.
+        # Treat it as a secret. Only device id, status and issue codes are sent;
+        # never the upload token or resident data.
+        "ping_url": None,
+        "ping_timeout_s": 10,
+        "startup_grace_s": 60,    # no success heartbeat/ping before this; crash loops stay silent
+        "camera_stale_s": 10.0,   # no frame for this long = camera problem
+        # alert: report only. restart: exit so systemd restarts the service
+        # (use on the Pi; a manually started laptop service will just stop).
+        "camera_stale_action": "alert",
+        "analysis_timeout_s": 1800.0,
+        "max_analysis_attempts": 3,
+        # Alert in health status if no motion is seen for this long.
+        # Empty disables it; set per site (a quiet wing is not a fault).
+        "no_motion_alert_s": None,
+        "disk_free_min_gb": 2.0,
     },
     "analysis_overrides": {},
 }
@@ -223,6 +262,27 @@ def _validate(data: dict) -> None:
         problems.append("camera.sensor_mode must be auto or full")
     if data["camera"]["rotate"] not in (0, 90, 180, 270):
         problems.append("camera.rotate must be 0, 90, 180 or 270")
+    health = data.get("health") or {}
+    if health.get("camera_stale_action") not in ("alert", "restart"):
+        problems.append("health.camera_stale_action must be alert or restart")
+    for key in ("heartbeat_s", "ping_timeout_s", "startup_grace_s", "camera_stale_s", "analysis_timeout_s",
+                "max_analysis_attempts", "disk_free_min_gb"):
+        try:
+            if float(health.get(key)) <= 0:
+                problems.append(f"health.{key} must be positive")
+        except (TypeError, ValueError):
+            problems.append(f"health.{key} must be a number")
+    ping_url = health.get("ping_url")
+    if ping_url and not (str(ping_url).startswith("https://")
+                         or str(ping_url).startswith("http://127.0.0.1")
+                         or str(ping_url).startswith("http://localhost")):
+        problems.append("health.ping_url must be https (http only for localhost testing)")
+    if health.get("no_motion_alert_s") is not None:
+        try:
+            if float(health["no_motion_alert_s"]) <= 0:
+                problems.append("health.no_motion_alert_s must be positive or empty")
+        except (TypeError, ValueError):
+            problems.append("health.no_motion_alert_s must be a number or empty")
     if problems:
         raise ValueError("invalid gaitedge settings: " + "; ".join(problems))
 

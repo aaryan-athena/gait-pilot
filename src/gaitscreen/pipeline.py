@@ -38,9 +38,10 @@ from .quality.diagnostics import RecordingReport, diagnose
 from .quality.score import score_session
 from .storage.artifacts import SessionArtifacts
 from .storage.repository import SessionRecord, SessionRepository, make_session_id
-from .types import (PixelSeries, QualityReport, RawLandmarks, SpeedFeasibility,
-                    VideoInfo)
+from .types import (CORE_METRICS, PixelSeries, QualityReport, RawLandmarks,
+                    SpeedFeasibility, VideoInfo)
 from .version import ALGO_VERSION
+from .walk_zone import public_report as walk_zone_public_report
 
 
 @dataclass
@@ -61,6 +62,8 @@ class Extraction:
     # Lens model the landmarks were corrected with, if any. ``raw`` stays as
     # the camera saw it (and as archived); ``series`` is corrected.
     lens: Optional["LensModel"] = None
+    floor_setup: object = None
+    camera_view: dict = field(default_factory=dict)
 
     @property
     def warnings(self) -> list[str]:
@@ -93,6 +96,8 @@ def extract_session(
     progress: Optional[callable] = None,
     check_camera_motion: bool = True,
     lens: Optional["LensModel"] = None,
+    floor_setup=None,
+    camera_view: Optional[dict] = None,
 ) -> Extraction:
     """Run stage 1 over one video file.
 
@@ -115,7 +120,9 @@ def extract_session(
             note="camera-motion check skipped",
         )
 
-    return extraction_from_raw(raw, cfg, motion=motion, calibration=calibration, lens=lens)
+    return extraction_from_raw(
+        raw, cfg, motion=motion, calibration=calibration, lens=lens,
+        floor_setup=floor_setup, camera_view=camera_view)
 
 
 def extraction_from_raw(
@@ -125,6 +132,8 @@ def extraction_from_raw(
     motion: Optional[CameraMotion] = None,
     calibration: Optional[Calibration] = None,
     lens: Optional["LensModel"] = None,
+    floor_setup=None,
+    camera_view: Optional[dict] = None,
 ) -> Extraction:
     """Everything in stage 1 after pose estimation.
 
@@ -168,6 +177,8 @@ def extraction_from_raw(
         subject_px_height=subject_pixel_height(series),
         view=view,
         lens=lens,
+        floor_setup=floor_setup,
+        camera_view=dict(camera_view or {}),
     )
 
 
@@ -221,6 +232,8 @@ def analyse_video(
     progress: Optional[callable] = None,
     check_camera_motion: bool = True,
     lens: Optional["LensModel"] = None,
+    floor_setup=None,
+    camera_view: Optional[dict] = None,
 ) -> SessionResult:
     """Run the whole pipeline over one video.
 
@@ -232,6 +245,7 @@ def analyse_video(
     extraction = extract_session(
         video_path, cfg, calibration=calibration, project_root=project_root,
         progress=progress, check_camera_motion=check_camera_motion, lens=lens,
+        floor_setup=floor_setup, camera_view=camera_view,
     )
     return analyse_extraction(
         extraction, cfg, user_id=user_id, session_date=session_date,
@@ -256,23 +270,56 @@ def analyse_extraction(
     be tracked once and still be judged against each person's own history.
     """
     session_date = session_date or date_type.today().isoformat()
-    analysis = analyse(extraction, cfg)
-    coronal = analysis.view is not None and analysis.view.kind == view_module.CORONAL
-    quality = score_session(
-        extraction.series, extraction.raw, cfg,
-        cycles=None if coronal else analysis.cycles,
-        n_passes=analysis.metrics.n_passes if coronal else None,
-        declared_device=declared_device,
-    )
+    analysis, quality, recording = _analyse_once(
+        extraction, cfg, declared_device=declared_device)
+    retry_notes: list[str] = []
+    if not recording.no_coherent_person \
+            and int((analysis.cycle_summary or {}).get("n_valid", 0) or 0) == 0:
+        retry = _retry_lower_visibility(extraction, cfg)
+        if retry is not None:
+            retry_extraction, retry_cfg = retry
+            retry_analysis, retry_quality, retry_recording = _analyse_once(
+                retry_extraction, cfg, declared_device=declared_device)
+            retry_valid = int(
+                (retry_analysis.cycle_summary or {}).get("n_valid", 0) or 0)
+            if retry_valid > 0 and not retry_recording.no_coherent_person:
+                extraction = retry_extraction
+                analysis = retry_analysis
+                quality = retry_quality
+                recording = retry_recording
+                quality.low_confidence = True
+                quality.low_confidence_reason = "visibility_retry"
+                quality.baseline_eligible = False
+                quality.baseline_ineligible_reason = "visibility retry"
+                quality.components["visibility_retry"] = 0.0
+                quality.notes.append(
+                    "this walk was recovered at a lower landmark-visibility "
+                    "threshold, so it is low-confidence and excluded from "
+                    "personal baseline calculations until retried walks have "
+                    "been compared with normal-threshold walks")
+                retry_reason = (
+                    "recovered at a lower landmark-visibility threshold; "
+                    "treat as trend-only until retried walks have been "
+                    "compared with normal-threshold walks")
+                for metric in (*CORE_METRICS, "step_time_asymmetry_pct"):
+                    if analysis.metrics.value(metric) is not None:
+                        analysis.metrics.low_confidence_metrics.setdefault(
+                            metric, retry_reason)
+                retry_notes.append(
+                    "no usable stride survived the normal landmark-visibility "
+                    "threshold, so the stored landmarks were retried at "
+                    f"{retry_cfg['landmarks.visibility_threshold']:.1f}; "
+                    f"{retry_valid} usable stride(s) were recovered")
+    if recording.no_coherent_person:
+        _reject_no_coherent_person(analysis, quality)
     flags = evaluate_flags(
         analysis.metrics, quality,
         history if history is not None else pd.DataFrame(), cfg,
         view_kind=analysis.view.kind if analysis.view else None,
+        measurement_hash=(analysis.walk_zone or {}).get("measurement_hash"),
+        assistive_device=quality.assistive_device,
+        assistive_device_source=quality.assistive_device_source,
     )
-    # Diagnostics run last: they describe the *recording*, and the most useful
-    # of them (how many strides survived) is only known once segmentation has
-    # been attempted.
-    recording = diagnose(extraction, analysis, cfg)
 
     return SessionResult(
         extraction=extraction,
@@ -284,7 +331,113 @@ def analyse_extraction(
         session_date=session_date,
         session_id=make_session_id(user_id, session_date, str(extraction.info.path)),
         assistive_device=quality.assistive_device,
-        notes=flags.baseline_notes,
+        notes=[*retry_notes, *flags.baseline_notes],
+    )
+
+
+def _analyse_once(extraction: Extraction, cfg: Config, *, declared_device=None):
+    """Segment, score and diagnose one extraction without flagging it."""
+    analysis = analyse(extraction, cfg)
+    coronal = analysis.view is not None and analysis.view.kind == view_module.CORONAL
+    quality = score_session(
+        extraction.series, extraction.raw, cfg,
+        cycles=None if coronal else analysis.cycles, passes=analysis.passes,
+        n_passes=analysis.metrics.n_passes if coronal else None,
+        declared_device=declared_device,
+    )
+    # Diagnostics describe the *recording*, and the most useful of them (how
+    # many strides survived) is only known once segmentation has been
+    # attempted. They run before flagging so a hallucinated body can be
+    # rejected before any metric is compared with a threshold or baseline.
+    recording = diagnose(extraction, analysis, cfg)
+    if (analysis.walk_zone or {}).get("withheld"):
+        quality.baseline_eligible = False
+        quality.baseline_ineligible_reason = (
+            f"only {analysis.walk_zone['included_strides']} strides inside "
+            f"the walk zone; {analysis.walk_zone['min_strides']} needed")
+    if (analysis.walk_zone or {}).get("low_confidence"):
+        quality.low_confidence = True
+        quality.low_confidence_reason = "walk_zone_ankle_fallback"
+        quality.baseline_eligible = False
+        quality.baseline_ineligible_reason = "walk-zone ankle fallback"
+        quality.components["walk_zone_ankle_fallback"] = 0.0
+        quality.notes.append(
+            "more than half of included strides used the ankle fallback for "
+            "footfall position, so this walk is low confidence")
+    return analysis, quality, recording
+
+
+def _retry_lower_visibility(extraction: Extraction, cfg: Config):
+    """Rebuild trajectories from stored landmarks at a lower threshold.
+
+    Pose estimation is not repeated.  This only runs when the normal path
+    found no usable stride, and the caller accepts the retry only when it
+    finds strides without tripping the person-coherence gate.
+    """
+    current = float(cfg["landmarks.visibility_threshold"])
+    retry = float(cfg.get("landmarks.retry_visibility_threshold", current))
+    if retry >= current:
+        return None
+    retry_cfg = cfg.with_overrides(
+        {"landmarks": {"visibility_threshold": retry}})
+    retry_extraction = extraction_from_raw(
+        extraction.raw,
+        retry_cfg,
+        motion=extraction.camera_motion,
+        calibration=extraction.calibration,
+        lens=extraction.lens,
+        floor_setup=extraction.floor_setup,
+        camera_view=extraction.camera_view,
+    )
+    return retry_extraction, retry_cfg
+
+
+def _reject_no_coherent_person(analysis: SessionAnalysis,
+                               quality: QualityReport) -> None:
+    """Withhold every gait result from a clip with no coherent person.
+
+    The segmentation layer can find cycles in furniture landmarks. Keeping
+    those numbers as low-confidence metrics would still let them reach cards,
+    baselines, identity matching, and uploads. They are therefore removed,
+    while the diagnostics retain the evidence for why the clip was rejected.
+    """
+    reason = (
+        "no coherent walking person was found in this recording, so gait "
+        "measurements were withheld"
+    )
+    metrics = analysis.metrics
+    for metric in (*CORE_METRICS, "step_time_asymmetry_pct"):
+        metrics.mark_unavailable(metric, reason)
+    metrics.stride_time_mean_s = None
+    metrics.stride_time_sd_s = None
+    metrics.n_strides_valid = 0
+    metrics.n_passes = 0
+    metrics.low_confidence_metrics.clear()
+    metrics.lower_bounds.clear()
+
+    rejected_cycles = int((analysis.cycle_summary or {}).get("n_valid", 0) or 0)
+    analysis.cycle_summary = {
+        **(analysis.cycle_summary or {}),
+        "n_valid": 0,
+        "rejected_no_coherent_person": rejected_cycles,
+    }
+    analysis.events = []
+    analysis.cycles = []
+    analysis.passes = []
+    analysis.range_of_motion = {}
+    analysis.event_agreement_ms = None
+    # Segmentation notes can quote the hallucinated cadence. Replace them so
+    # the rejected numbers do not reappear in an analysis-notes panel.
+    analysis.notes = [reason]
+
+    quality.score = 0.0
+    quality.low_confidence = True
+    quality.baseline_eligible = False
+    quality.baseline_ineligible_reason = "no coherent walking person"
+    quality.components["person_coherence"] = 0.0
+    quality.notes.append(
+        "no coherent walking person was found, so this recording is excluded "
+        "from measurement and personal baseline calculations"
     )
 
 
@@ -320,6 +473,7 @@ def persist_session(
             "max_gap_frames": info.max_gap_frames,
         },
         "cycle_summary": result.analysis.cycle_summary,
+        "walk_zone": walk_zone_public_report(result.analysis.walk_zone),
         "range_of_motion": result.analysis.range_of_motion,
         "camera_side": result.analysis.camera_side,
         "view_kind": result.analysis.view.kind if result.analysis.view else None,
@@ -334,7 +488,8 @@ def persist_session(
         "recording_measurements": result.diagnostics.measurements,
     })
     if cfg["storage.keep_raw_landmarks"]:
-        artifacts.save_raw_landmarks(result.extraction.raw)
+        mask = (result.analysis.walk_zone or {}).get("_included_frame_mask")
+        artifacts.save_raw_landmarks(result.extraction.raw, frame_mask=mask)
     artifacts.save_angle_curves(result.analysis.angles)
     result.artifacts_dir = str(artifacts.dir)
 
@@ -356,6 +511,7 @@ def persist_session(
         video_height=info.height,
         camera_side=result.analysis.camera_side,
         view_kind=result.analysis.view.kind if result.analysis.view else None,
+        measurement_hash=(result.analysis.walk_zone or {}).get("measurement_hash"),
         assistive_device=result.assistive_device,
         speed_feasibility={
             "feasible": speed.feasible,

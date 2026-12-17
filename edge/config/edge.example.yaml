@@ -16,11 +16,22 @@ camera:
 
 trigger:
   mode: motion                # motion | manual | continuous
-  stop_after_s: 8.0           # hold the clip open through a turn out of frame
+  stop_after_s: 5.0           # brief pause stays in clip; second walker usually separate
   min_clip_s: 4.0
   max_clip_s: 90.0
+  extension_stride_m: 0.7    # trigger-only extension beyond floor rectangle
+  body_height_margin_frac: 0.15
+  # Manual hallway polygon at /calibrate overrides the derived trigger region.
+  # With no manual region, floor rectangle + extensions + body height is used.
+  # The start threshold is a share of the marked region, so a smaller region
+  # makes the same person a larger share and the trigger more sensitive.
+  lighting_change_frac: 0.35  # heavy change both inside and outside the
+                              # region at once may be lighting
+  lighting_brightness_jump: 10.0  # mean brightness jump, 0-255, confirming
+                                  # lighting; without it, treat as motion
 
 record:
+  blackout_outside_motion_region: true  # pilot privacy default
   codec: h264                 # set to mjpeg if `gaitedge bench` says h264 is too slow
 
 processing:
@@ -40,6 +51,7 @@ storage:
   max_disk_gb: 20
   keep_raw_after_upload: false   # raw footage of people is deleted once delivered
   keep_days: 14
+  keep_non_walk: false          # diagnosis: keep clips with no measurable walk (in failed)
 
 # Overrides to the shared analysis config. Leave empty: anything set here
 # makes this device measure differently from the others, and is reported with
@@ -55,3 +67,15 @@ preview:
   allow_remote_changes: false # calibration (/calibrate) only from the device itself
 
 analysis_overrides: {}
+
+health:
+  heartbeat_s: 300            # status for the server/watcher; missed beats = offline alert
+  ping_url: null              # optional Healthchecks URL, e.g. https://hc-ping.com/<uuid>; treat as secret
+  ping_timeout_s: 10
+  startup_grace_s: 60         # first heartbeat/ping waits this long, so crash loops never ping success
+  camera_stale_s: 10          # no frame for this long is a camera fault
+  camera_stale_action: restart # Pi service: exit so systemd restarts it; use alert on a laptop
+  analysis_timeout_s: 1800    # kill and retry a hung analysis after this long
+  max_analysis_attempts: 3    # then quarantine the job in failed
+  no_motion_alert_s: 86400    # warn if no motion for a day; set per site or leave empty
+  disk_free_min_gb: 2         # warn below this much free space

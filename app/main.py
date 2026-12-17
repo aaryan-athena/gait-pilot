@@ -56,8 +56,7 @@ assert list(PAGES) == ui.PAGES
 #: Widget keys whose values should survive switching pages. Streamlit forgets
 #: a widget's state when a run does not draw it, which would wipe the person's
 #: name every time someone glanced at the trends page mid-session.
-PERSISTENT_KEYS = ("person_name", "session_date", "trends_person",
-                   "video_source", "sample_key")
+PERSISTENT_KEYS = ("person_name", "session_date", "trends_person")
 
 _THRESHOLD_LABELS = {
     "gait_speed_mps": "Speed",

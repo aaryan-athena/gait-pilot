@@ -349,10 +349,6 @@ def _plain_caveat(technical: Optional[str], include_technical: bool = False) -> 
     if not technical:
         return None
     lowered = technical.lower()
-    if "steps per leg" in lowered and "ordinary step-to-step" in lowered:
-        return ("Based on a small number of steps, so a gap of a few points can "
-                "be ordinary variation. It is only flagged when the difference is "
-                "too large for that to explain.")
     if "fps" in lowered and "quantised" in lowered:
         return ("Treat as a rough figure: the video frame rate is too low to "
                 "time steps precisely. Record at 60 fps for a reliable value.")
@@ -385,6 +381,14 @@ def _verdict(result, cards: list[MetricCard], n_measured: int,
     # Verdict logic uses the flag-derived statuses, not the cards' display
     # statuses: a trend-only metric shows "Trend only" on its card but its
     # flags must still drive (or be held back from) the headline.
+    diagnostics = getattr(result, "diagnostics", None)
+    if getattr(diagnostics, "no_coherent_person", False):
+        return (
+            "This video could not be measured",
+            "No coherent walking person was found in the recording, so gait "
+            "measurements were withheld. The feedback below says what to change.",
+            "insufficient",
+        )
     if n_measured == 0:
         return (
             "This video could not be measured",
@@ -408,9 +412,8 @@ def _verdict(result, cards: list[MetricCard], n_measured: int,
         names = _join([c.name.lower() for c in attention])
         return (
             f"Worth discussing: {names}",
-            "One or more measures fall outside the range this tool uses as a "
-            "prompt to look more closely. That is not a diagnosis -- it is a "
-            "suggestion to raise it with a clinician." + caveat,
+            "One or more measures are worth a closer look. This is not a "
+            "diagnosis; it is a suggestion to raise them with a clinician." + caveat,
             "watch" if caveat else "attention",
         )
     if watch:
@@ -473,7 +476,11 @@ def _confidence_caveat(result) -> str:
 
     quality = getattr(result, "quality", None)
     if quality is not None and getattr(quality, "low_confidence", False):
-        reasons.append("the recording scored below the quality threshold")
+        if getattr(quality, "low_confidence_reason", None) == "visibility_retry":
+            reasons.append(
+                "the walk was recovered at a lower landmark-visibility threshold")
+        else:
+            reasons.append("the recording scored below the quality threshold")
 
     diagnostics = getattr(result, "diagnostics", None)
     blockers = getattr(diagnostics, "blockers", []) if diagnostics else []

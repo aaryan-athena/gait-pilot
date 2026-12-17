@@ -44,15 +44,6 @@ The far limb is hidden behind the near one for much of stance (the far arm was
 untracked in 240 of 250 frames on the sample clips), so it is noisier. Record
 one pass in each direction; `camera_side` is stored per pass to support this.
 
-Measured on the 10 metronome clips in `data/CACDemo_Final`: healthy walks read
-3–12% step-length asymmetry. Whichever foot is nearer the camera reads a step
-several percent longer, flipping sign with walking direction, and each leg
-contributes only about eight steps, so the same walk re-encoded read 2.7% and
-then 6.5%. Neither effect can be removed with one camera. Since 0.6.0 the value
-is still shown, but a flag needs the difference to clear the threshold at the
-lower 95% bound given the step-to-step spread: the two healthy clips that had
-flagged at 11–12% no longer do, and the simulated limp (33%) still flags high.
-
 ## 6. Walking aids cannot be detected
 
 MediaPipe Pose does not see a cane or walker. The `assistive_device` field

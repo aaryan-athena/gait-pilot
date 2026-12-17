@@ -33,7 +33,9 @@ def routes(agent: "Agent") -> tuple[dict, dict]:
     post = {"/calibrate/floor": page.save_floor, "/calibrate/floor/delete": page.delete_floor,
             "/calibrate/lens/start": page.lens_start, "/calibrate/lens/finish": page.lens_finish,
             "/calibrate/lens/cancel": page.lens_cancel,
-            "/calibrate/lens/delete": page.delete_lens}
+            "/calibrate/lens/delete": page.delete_lens,
+            "/calibrate/motion-region": page.save_motion_region,
+            "/calibrate/motion-region/delete": page.delete_motion_region}
     return get, post
 
 
@@ -63,10 +65,20 @@ class _Page:
             lens = {"summary": m.describe(), **m.to_dict()} if m else None
         except Exception as exc:  # noqa: BLE001
             lens = {"error": str(exc)}
+        try:
+            r = geometry.load_motion_region(self.settings)
+            motion_region = r.to_dict() if r else None
+            if r is not None:
+                warning = r.view_warning(self.settings)
+                if warning:
+                    motion_region = {**motion_region, "warning": warning}
+        except Exception as exc:  # noqa: BLE001
+            motion_region = {"error": str(exc)}
         session = self.agent.lens_session
         return _json(200, {"width": size[0] if size else None,
                            "height": size[1] if size else None,
                            "floor": floor, "lens": lens,
+                           "motion_region": motion_region,
                            "lens_session": session.status() if session else None,
                            "lens_result": getattr(self.agent, "lens_result", None),
                            "coverage_m": self.settings["processing.coverage_m"]})
@@ -123,6 +135,10 @@ class _Page:
         if not size:
             return _json(409, {"ok": False, "message": "the camera is not running yet"})
         w, h = size
+        if not body.get("diagonal_m"):
+            return _json(400, {"ok": False, "message": "Measure diagonal A-C; it must agree within about 2%."})
+        if not body.get("test_walk_confirmed"):
+            return _json(400, {"ok": False, "message": "Do the installer test walk and confirm it before saving."})
         try:
             setup = FloorSetup.from_pixels(
                 body.get("points") or [], w, h, length_m=float(body.get("length_m") or 0),
@@ -130,9 +146,14 @@ class _Page:
                 diagonal_m=float(body["diagonal_m"]) if body.get("diagonal_m") else None,
                 lens=_lens_or_none(self.settings, w, h))
             setup.calibration_for(w, h, lens=_lens_or_none(self.settings, w, h))
+            setup.body_height_near_frac = float(body["body_height_near_frac"]) if body.get("body_height_near_frac") else None
+            setup.body_height_far_frac = float(body["body_height_far_frac"]) if body.get("body_height_far_frac") else None
+            from datetime import datetime, timezone
+            setup.validated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         except (CalibrationError, ValueError, TypeError) as exc:
             return _json(400, {"ok": False, "message": str(exc)})
         setup.save(geometry.floor_path(self.settings))
+        self.agent.reset_trigger()
         log.info("floor marks saved: %s%s", setup.describe(),
                  f" ({setup.notes})" if setup.notes else "")
         return _json(200, {"ok": True, "message": f"Saved: {setup.describe()}. Used from the "
@@ -142,6 +163,40 @@ class _Page:
         geometry.floor_path(self.settings).unlink(missing_ok=True)
         log.info("floor marks removed")
         return _json(200, {"ok": True, "message": "Floor marks removed."})
+
+    # -- motion region ---------------------------------------------------------
+    def save_motion_region(self, body: dict):
+        try:
+            size = self.agent.frame_size
+            region = geometry.MotionRegion.from_points(
+                body.get("points") or [],
+                camera_backend=str(self.settings["camera.backend"]),
+                sensor_mode=str(self.settings["camera.sensor_mode"]),
+                rotate=int(self.settings["camera.rotate"]),
+                width=size[0] if size else int(self.settings["camera.width"]),
+                height=size[1] if size else int(self.settings["camera.height"]))
+        except (ValueError, TypeError) as exc:
+            return _json(400, {"ok": False, "message": str(exc)})
+        region.save(geometry.motion_region_path(self.settings))
+        self.agent.reset_trigger()
+        log.info("motion region saved: %s", region.describe())
+        return _json(200, {
+            "ok": True,
+            "message": f"Saved motion region: {region.describe()}. Motion "
+                       "outside it will not start a recording. The background "
+                       "is relearning now; wait about 20 seconds before testing.",
+            "motion_region": region.to_dict(),
+        })
+
+    def delete_motion_region(self, _body):
+        geometry.motion_region_path(self.settings).unlink(missing_ok=True)
+        self.agent.reset_trigger()
+        log.info("motion region removed")
+        return _json(200, {
+            "ok": True,
+            "message": "Motion region removed. The whole picture counts again. "
+                       "The background is relearning now.",
+        })
 
     # -- lens ------------------------------------------------------------------
     def lens_start(self, body: dict):
@@ -249,12 +304,15 @@ Recording pauses meanwhile.</p>
 as long along the walk as the picture shows, as deep as the strip people walk in.
 Click them below in order: <b>A</b> near-left, <b>B</b> near-right, <b>C</b> far-right,
 <b>D</b> far-left ("near" = closer to the camera). Measure the rectangle; the diagonal
-(A to C) is optional but catches a rectangle that is not square.</p>
+(A to C) is required and must agree within about 2%. Do an installer test walk, note body height as a fraction of picture height at near and far edges, then confirm it.</p>
 <div class="stage"><img id="still" alt="camera picture"><canvas id="marks"></canvas></div>
 <div style="margin:.6rem 0">
 <label>Length A&ndash;B (m) <input id="len" type="number" step="0.01" min="1"></label>
 <label>Depth A&ndash;D (m) <input id="dep" type="number" step="0.01" min="0.3"></label>
-<label>Diagonal A&ndash;C (m, optional) <input id="diag" type="number" step="0.01"></label></div>
+<label>Diagonal A&ndash;C (m) <input id="diag" type="number" step="0.01"></label>
+<label>Body height near (fraction) <input id="bodyNear" type="number" step="0.01" min="0.1" max="1"></label>
+<label>Body height far (fraction) <input id="bodyFar" type="number" step="0.01" min="0.1" max="1"></label>
+<label><input id="testWalk" type="checkbox"> Installer test walk confirmed</label></div>
 <button id="refresh" class="secondary">Take a fresh picture</button>
 <button id="undo" class="secondary">Undo last mark</button>
 <button id="save">Save floor marks</button>
@@ -263,10 +321,30 @@ Click them below in order: <b>A</b> near-left, <b>B</b> near-right, <b>C</b> far
 <div id="checkBox" style="display:none"><p>Check: the 0.5&nbsp;m grid should lie flat on the floor,
 through the tape marks and parallel to the hallway. If it does not, the marks or measurements are off.</p>
 <img id="check" style="max-width:100%;border-radius:8px"></div></div>
+<div class="card"><h2>3. Motion region <span id="regionBadge" class="pill"></span></h2>
+<p>Click around the part of the picture where a resident walks, in order, then save.
+Include the resident's whole body, from head to feet. Leave out doors, windows, curtains
+and TVs where you can: motion outside this outline will not start a recording.
+If a light switches on and both inside and outside change heavily at once, that is
+treated as a lighting change, not a walk, and the background relearns.
+The start threshold is a share of this outline, so a smaller outline makes the same
+person a larger share and the trigger more sensitive.
+If no manual region is saved, the trigger region is derived from the floor rectangle plus about one stride at each end and body height. Manual region overrides it. Only the walking area is recorded; everything else is blacked out before saving. Saving or removing a region makes the background relearn,
+so wait about 20 seconds before testing it.</p>
+<div class="stage"><img id="regionStill" alt="camera picture for motion region">
+<canvas id="regionMarks"></canvas></div>
+<div style="margin:.6rem 0">
+<button id="regionRefresh" class="secondary">Take a fresh picture</button>
+<button id="regionUndo" class="secondary">Undo last point</button>
+<button id="regionClear" class="secondary">Clear points</button>
+<button id="regionSave">Save motion region</button>
+<button id="regionDelete" class="secondary">Remove motion region</button></div>
+<div id="regionMsg" class="msg"></div></div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 let pts=[], natural=[0,0], polling=null;
+let regionPts=[], regionNatural=[0,0], savedRegion=null;
 function say(el,text,cls){el.textContent=text||'';el.className='msg '+(cls||'');}
 async function post(url,body){
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
@@ -283,17 +361,56 @@ function draw(){
 }
 function loadStill(){const img=$('still');img.onload=()=>{natural=[img.naturalWidth,img.naturalHeight];draw();};
   img.src='/calibrate/still.jpg?'+Date.now();}
+function drawRegion(){
+  const img=$('regionStill'),c=$('regionMarks');
+  c.width=img.clientWidth;c.height=img.clientHeight;
+  const g=c.getContext('2d');
+  function outline(points,colour,dashed){
+    if(!points||points.length<2)return;
+    g.save();g.lineWidth=3;g.strokeStyle=colour;g.fillStyle=colour;
+    if(dashed)g.setLineDash([8,6]);
+    g.beginPath();points.forEach((p,i)=>i?g.lineTo(p[0]*c.width,p[1]*c.height):g.moveTo(p[0]*c.width,p[1]*c.height));
+    if(points.length>2)g.closePath();g.stroke();g.restore();
+    points.forEach(p=>{g.beginPath();g.arc(p[0]*c.width,p[1]*c.height,5,0,7);g.fill();});
+  }
+  outline(savedRegion,'#8aa3aa',true);
+  outline(regionPts,'#3fb6a8',false);
+}
+function loadRegionStill(){const img=$('regionStill');
+  img.onload=()=>{regionNatural=[img.naturalWidth,img.naturalHeight];drawRegion();};
+  img.src='/calibrate/still.jpg?'+Date.now();}
 $('marks').onclick=e=>{if(pts.length>=4)return;const c=$('marks'),r=c.getBoundingClientRect();
   pts.push([(e.clientX-r.left)*natural[0]/c.width,(e.clientY-r.top)*natural[1]/c.height]);draw();};
 $('undo').onclick=()=>{pts.pop();draw();};
 $('refresh').onclick=()=>{loadStill();};
-window.onresize=draw;
+window.onresize=()=>{draw();drawRegion();};
 $('save').onclick=async()=>{
   if(pts.length!=4)return say($('floorMsg'),'Click all four marks first (A, B, C, D).','bad');
   const j=await post('/calibrate/floor',{points:pts,length_m:+$('len').value,depth_m:+$('dep').value,
-    diagonal_m:$('diag').value?+$('diag').value:null});
+    diagonal_m:$('diag').value?+$('diag').value:null,
+    body_height_near_frac:$('bodyNear').value?+$('bodyNear').value:null,
+    body_height_far_frac:$('bodyFar').value?+$('bodyFar').value:null,
+    test_walk_confirmed:$('testWalk').checked});
   say($('floorMsg'),j.message+(j.warnings&&j.warnings.length?' Note: '+j.warnings.join('; ')+'.':''),j.ok?'ok':'bad');
   if(j.ok){pts=[];draw();refresh();}
+};
+$('regionMarks').onclick=e=>{if(regionPts.length>=32)return;
+  const c=$('regionMarks'),r=c.getBoundingClientRect();
+  regionPts.push([(e.clientX-r.left)/c.width,(e.clientY-r.top)/c.height]);drawRegion();};
+$('regionRefresh').onclick=()=>{loadRegionStill();};
+$('regionUndo').onclick=()=>{regionPts.pop();drawRegion();};
+$('regionClear').onclick=()=>{regionPts=[];drawRegion();};
+$('regionSave').onclick=async()=>{
+  if(regionPts.length<3)return say($('regionMsg'),'Click at least three points around the hallway first.','bad');
+  const j=await post('/calibrate/motion-region',{points:regionPts});
+  say($('regionMsg'),j.message,j.ok?'ok':'bad');
+  if(j.ok){savedRegion=regionPts;regionPts=[];drawRegion();refresh();}
+};
+$('regionDelete').onclick=async()=>{
+  if(!confirm('Remove the motion region? The whole picture will count again.'))return;
+  const j=await post('/calibrate/motion-region/delete');
+  say($('regionMsg'),j.message,j.ok?'ok':'bad');
+  if(j.ok){savedRegion=null;regionPts=[];drawRegion();refresh();}
 };
 $('floorDelete').onclick=async()=>{if(!confirm('Remove the floor marks? Speed will fall back to the coverage length, if set.'))return;
   const j=await post('/calibrate/floor/delete');say($('floorMsg'),j.message,j.ok?'ok':'bad');refresh();};
@@ -309,6 +426,10 @@ async function refresh(){
   const s=await (await fetch('/calibrate/state',{cache:'no-store'})).json();
   $('lensBadge').textContent=s.lens?(s.lens.error?'unreadable':'saved'):'none';
   $('floorBadge').textContent=s.floor?(s.floor.error?'unreadable':'saved'):(s.coverage_m?'using coverage length':'none');
+  $('regionBadge').textContent=s.motion_region?(s.motion_region.error?'unreadable':s.motion_region.warning?'camera view changed':'saved'):'whole picture';
+  if(s.motion_region&&s.motion_region.warning)say($('regionMsg'),s.motion_region.warning+'. The whole picture counts until you mark it again.','bad');
+  savedRegion=s.motion_region&&s.motion_region.points?s.motion_region.points:null;
+  drawRegion();
   const ses=s.lens_session;
   $('lensStart').disabled=!!ses;$('lensCancel').disabled=!ses;$('lensFinish').disabled=!(ses&&ses.ready);
   if(ses){say($('lensInfo'),`${ses.views}/${ses.needed}+ views, picture covered ${Math.round(100*ses.coverage)}%. `+
@@ -321,5 +442,5 @@ async function refresh(){
     $('checkBox').style.display='';$('check').src='/calibrate/check.jpg?'+Date.now();}
   else $('checkBox').style.display='none';
 }
-loadStill();refresh();
+loadStill();loadRegionStill();refresh();
 </script></body></html>"""

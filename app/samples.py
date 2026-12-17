@@ -53,22 +53,22 @@ class Sample:
 
 SAMPLES: tuple[Sample, ...] = (
     Sample(
-        key="vishal_normal",
-        file="vishal_normal_95spm.mp4",
+        key="comfortable_pace",
+        file="sample_comfortable_pace.mp4",
         title="Comfortable pace",
         description="A steady walk at about 95 steps a minute, back and forth across "
                     "the frame. Even, regular steps at an unhurried speed.",
     ),
     Sample(
-        key="vishal_slow",
-        file="vishal_slow_75spm.mp4",
+        key="slow_pace",
+        file="sample_slow_pace.mp4",
         title="Slow pace",
         description="The same walker at about 75 steps a minute. Slower speed and "
                     "longer time on both feet, with nothing else out of place.",
     ),
     Sample(
-        key="vishal_limp",
-        file="vishal_limping.mp4",
+        key="simulated_limp",
+        file="sample_simulated_limp.mp4",
         title="Simulated limp",
         description="Favouring one leg. Shows how uneven steps and irregular timing "
                     "are picked up and flagged.",

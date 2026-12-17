@@ -112,6 +112,150 @@ def test_undelivered_work_is_never_pruned(tmp_path):
     assert spool.full(max_gb=0.000001)
 
 
+def _created_days_ago(job, days):
+    """Rewrite a job's created_at to ``days`` ago (same format as new_job)."""
+    import datetime
+
+    dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    job.data["created_at"] = dt.strftime("%Y-%m-%dT%H:%M:%S%z")
+    job.save()
+
+
+def test_prune_keeps_result_json_for_old_finished_jobs(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    job = spool.new_job("dev")
+    (job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (job.dir / "overlay.mp4").write_bytes(b"y" * 500_000)
+    (job.dir / "result.json").write_text('{"metrics": {"gait_speed_mps": 1.1}}')
+    faces = job.dir / "faces"
+    faces.mkdir()
+    (faces / "face_0.jpg").write_bytes(b"z" * 4_000)
+    spool.move(job, "done")
+    _created_days_ago(job, 30)
+
+    removed = spool.prune(max_gb=20.0, keep_days=14)
+
+    assert removed == []
+    assert not (job.dir / "clip.mkv").exists()
+    assert not (job.dir / "overlay.mp4").exists()
+    assert not (job.dir / "faces").exists()
+    assert (job.dir / "result.json").read_text().startswith('{"metrics"')
+    assert (job.dir / "job.json").exists()
+    assert spool.counts()["done"] == 1
+    assert job.id in {j.id for j in spool.jobs("done")}
+    kept = [j for j in spool.jobs("done") if j.id == job.id][0]
+    assert kept.data["media_pruned"] is True
+
+
+def test_prune_never_touches_old_undelivered_work(tmp_path):
+    import os
+
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    waiting = spool.new_job("dev")
+    (waiting.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    spool.move(waiting, "upload")
+    old = time.time() - 30 * 86400
+    os.utime(waiting.dir, (old, old))
+
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert spool.counts()["upload"] == 1
+    assert (waiting.dir / "clip.mkv").exists()
+
+
+def test_prune_under_disk_pressure_strips_media_not_results(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    finished = spool.new_job("dev")
+    (finished.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (finished.dir / "result.json").write_text('{"metrics": {"gait_speed_mps": 1.1}}')
+    spool.move(finished, "done")
+
+    spool.prune(max_gb=0.000001, keep_days=30)
+
+    assert not (finished.dir / "clip.mkv").exists()
+    assert (finished.dir / "result.json").exists()
+    assert spool.counts()["done"] == 1
+
+
+def test_prune_deletes_old_job_with_no_result_whole(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    job = spool.new_job("dev")
+    (job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    spool.move(job, "done")
+    _created_days_ago(job, 30)
+
+    removed = spool.prune(max_gb=20.0, keep_days=14)
+
+    assert removed == [job.id]
+    assert not job.dir.exists()
+    assert spool.counts()["done"] == 0
+
+
+def test_prune_age_comes_from_created_at_not_folder_mtime(tmp_path):
+    import os
+
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    # Old by created_at, but the folder itself was just touched (as a strip
+    # or a faces/ view would do): prune must still treat it as old.
+    old_job = spool.new_job("dev")
+    (old_job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (old_job.dir / "result.json").write_text('{"metrics": {}}')
+    spool.move(old_job, "done")
+    _created_days_ago(old_job, 30)
+    now = time.time()
+    os.utime(old_job.dir, (now, now))
+
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert not (old_job.dir / "clip.mkv").exists()
+    assert (old_job.dir / "result.json").exists()
+
+    # Fresh by created_at, but the folder mtime is old: prune must leave it.
+    fresh_job = spool.new_job("dev")
+    (fresh_job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (fresh_job.dir / "result.json").write_text('{"metrics": {}}')
+    spool.move(fresh_job, "done")
+    old = time.time() - 30 * 86400
+    os.utime(fresh_job.dir, (old, old))
+
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert (fresh_job.dir / "clip.mkv").exists()
+    assert (fresh_job.dir / "result.json").exists()
+
+
+def test_prune_skips_already_stripped_jobs(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    job = spool.new_job("dev")
+    (job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (job.dir / "result.json").write_text('{"metrics": {}}')
+    spool.move(job, "done")
+    _created_days_ago(job, 30)
+
+    spool.prune(max_gb=20.0, keep_days=14)
+    kept = [j for j in spool.jobs("done") if j.id == job.id][0]
+    assert kept.data["media_pruned"] is True
+
+    # A second prune must not re-process the job: result stays, and the
+    # job is still listed in done.
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert (job.dir / "result.json").exists()
+    assert spool.counts()["done"] == 1
+
+
 # --------------------------------------------------------------------------
 # trigger
 # --------------------------------------------------------------------------
@@ -155,6 +299,58 @@ def test_pre_roll_keeps_the_first_steps(settings_factory):
             break
     assert event.kind == "start"
     assert len(event.frames) == 30               # a full second of pre-roll
+
+
+def test_motion_region_ignores_movement_outside_the_hallway(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.0, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    # Right half of the picture is the hallway; the left half is a door/TV.
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    background = np.full((180, 320, 3), 90, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(background, i / 30).kind == "idle"
+
+    events = []
+    for i in range(60, 120):
+        frame = background.copy()
+        x = (i - 60) % 100
+        frame[20:170, x:x + 40] = 230          # movement only outside region
+        events.append(trigger.feed(frame, i / 30).kind)
+    assert "start" not in events
+    assert trigger.last_moving_frac == pytest.approx(0.0, abs=0.01)
+
+    events = []
+    for i in range(120, 180):
+        frame = background.copy()
+        x = 180 + (i - 120) % 100
+        frame[20:170, x:x + 40] = 230          # movement inside region
+        events.append(trigger.feed(frame, i / 30).kind)
+    assert "start" in events
+
+
+def test_motion_region_validation_and_round_trip(tmp_path, settings_factory):
+    from gaitedge import geometry
+
+    region = geometry.MotionRegion.from_points(
+        [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)])
+    assert region.area_frac == pytest.approx(0.64)
+    settings = settings_factory()
+    region.save(geometry.motion_region_path(settings))
+    loaded = geometry.load_motion_region(settings)
+    assert loaded == region
+    assert geometry.describe(settings)["motion_region"].startswith("4 points")
+
+    with pytest.raises(ValueError, match="at least three"):
+        geometry.MotionRegion.from_points([(0.1, 0.1), (0.9, 0.9)])
+    with pytest.raises(ValueError, match="crosses itself"):
+        geometry.MotionRegion.from_points(
+            [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)])
+    with pytest.raises(ValueError, match="between 5% and 95%"):
+        geometry.MotionRegion.from_points(
+            [(0.45, 0.45), (0.55, 0.45), (0.55, 0.55), (0.45, 0.55)])
 
 
 # --------------------------------------------------------------------------
@@ -291,7 +487,11 @@ def test_live_view_serves_page_status_and_frames():
     preview = Preview(port=0, fps=100, status=lambda: {"device": "d1", "recording": True})
     base = f"http://127.0.0.1:{preview.port}"
     try:
-        assert b"gaitedge" in urllib.request.urlopen(base + "/").read()
+        page = urllib.request.urlopen(base + "/").read()
+        assert b"gaitedge" in page
+        # The health tooltip joins issue messages with a JS newline escape;
+        # a literal newline inside the JS string breaks the whole page script.
+        assert b"join('\\n')" in page
         assert json.loads(urllib.request.urlopen(base + "/status").read())["device"] == "d1"
         frame = np.full((720, 1280, 3), 90, np.uint8)
         preview.offer(frame, recording_s=3.0, motion=0.05)
@@ -395,7 +595,8 @@ def test_calibration_page_saves_checks_and_refuses_bad_marks(settings_factory):
                                                   "depth_m": 1.2})
         assert status == 400 and not geometry.floor_path(s).exists()
         status, reply = send("/calibrate/floor", {"points": FLOOR_MARKS, "length_m": 3,
-                                                  "depth_m": 1.2, "diagonal_m": 3.23})
+                                                  "depth_m": 1.2, "diagonal_m": 3.23,
+                                                  "test_walk_confirmed": True})
         assert status == 200 and reply["ok"], reply
         assert geometry.floor_path(s).exists()
         check = urllib.request.urlopen(base + "/calibrate/check.jpg").read()
@@ -491,7 +692,11 @@ def test_walks_page_lists_queue_shows_results_and_guards_replay(settings_factory
     preview = Preview(port=0, get_routes=get, prefix_routes=prefix)
     base = f"http://127.0.0.1:{preview.port}"
     try:
-        assert b"Walks" in urllib.request.urlopen(base + "/walks").read()
+        page = urllib.request.urlopen(base + "/walks").read()
+        assert b"Walks" in page
+        assert b"longer than usual" in page
+        assert b"usually about" in page
+        assert b" of ~" not in page
         listing = json.loads(urllib.request.urlopen(base + "/walks/list").read())
         assert listing["counts"]["done"] == 1 and listing["counts"]["pending"] == 1
         assert listing["analysis_ratio"] == 2.0           # 40 s of work for 20 s of video
@@ -516,6 +721,84 @@ def test_walks_page_lists_queue_shows_results_and_guards_replay(settings_factory
             assert err.value.code == 404
     finally:
         preview.close()
+
+
+def test_analysis_estimate_uses_recent_jobs_and_fixed_overhead():
+    from gaitedge.walks_page import _WalksPage
+
+    # 20 s of fixed work plus 2 s per second of video.
+    rows = [
+        {"state": "done", "duration_s": 30.0, "analysis_s": 80.0},
+        {"state": "failed", "duration_s": 20.0, "analysis_s": 60.0},
+        {"state": "done", "duration_s": 10.0, "analysis_s": 40.0},
+        {"state": "processing", "duration_s": 10.0, "analysis_s": 999.0},
+    ]
+    assert _WalksPage._analysis_estimate(rows, 40.0) == pytest.approx(100.0)
+    assert _WalksPage._analysis_estimate(rows[:1], 15.0) == pytest.approx(40.0)
+    assert _WalksPage._analysis_estimate([], 15.0) is None
+    assert _WalksPage._analysis_estimate(rows, 0) is None
+
+    # The 21st finished job is old history and must not move the estimate.
+    recent = [{"state": "done", "duration_s": 10.0, "analysis_s": 20.0}
+              for _ in range(20)]
+    recent.append({"state": "done", "duration_s": 10.0, "analysis_s": 1000.0})
+    assert _WalksPage._analysis_estimate(recent, 10.0) == pytest.approx(20.0)
+
+
+def test_walks_listing_marks_overdue_analysis_without_zero_backlog(settings_factory):
+    import time as _time
+
+    from gaitedge import walks_page
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory())
+    done = agent.spool.new_job("test-device", duration_s=13.0)
+    done.data.update(analysis_s=27.0)
+    done.save()
+    agent.spool.move(done, "done", "analysed on device")
+
+    current = agent.spool.new_job("test-device", duration_s=13.0)
+    agent.spool.move(current, "processing", "analysis started")
+    started = _time.strftime("%Y-%m-%dT%H:%M:%S%z",
+                             _time.localtime(_time.time() - 43))
+    current.data["history"][-1]["at"] = started
+    current.save()
+
+    listing = json.loads(walks_page._WalksPage(agent).listing()[2])
+    row = next(j for j in listing["jobs"] if j["state"] == "processing")
+    assert row["expected_s"] == 27
+    assert row["elapsed_s"] >= 43
+    # Overdue does not mean finished: keep a small remaining allowance.
+    assert listing["backlog_s"] == 7
+
+
+def test_processor_never_calls_no_coherent_person_a_walk():
+    from types import SimpleNamespace
+
+    from gaitedge.processor import result_to_dict
+    from gaitscreen.config import Config
+    from gaitscreen.types import QualityReport, SessionMetrics
+
+    result = SimpleNamespace(
+        analysis=SimpleNamespace(
+            cycle_summary={"n_valid": 4}, view=None, passes=[object()],
+            events=[]),
+        extraction=SimpleNamespace(info=SimpleNamespace(
+            path="clip.mkv", width=1280, height=720, fps=30.0,
+            duration_s=13.0, dropped_frames=0, drop_rate_pct=0.0)),
+        metrics=SessionMetrics(cadence_spm=145.0),
+        quality=QualityReport(score=0.68, low_confidence=False),
+        flags=SimpleNamespace(flags=[]),
+        diagnostics=SimpleNamespace(
+            no_coherent_person=True, diagnostics=[]),
+        all_notes=[],
+    )
+
+    payload = result_to_dict(result, Config.load())
+
+    assert payload["summary"]["is_walk"] is False
+    assert payload["summary"]["no_coherent_person"] is True
+    assert payload["summary"]["tone"] == "insufficient"
 
 
 def test_manual_trigger_never_records_by_itself(settings_factory):
@@ -625,3 +908,400 @@ def test_people_pictures_are_made_ahead_once(settings_factory):
     assert page._ensure_thumb(todo[0], 0) is None
     assert (todo[0] / "faces" / "face_0.none").exists()
     assert page._missing_main_pictures() == [todo[1]]
+
+
+def test_calibrate_page_saves_motion_region_and_resets_trigger(settings_factory):
+    from gaitedge import calibrate_page, geometry
+
+    settings = settings_factory()
+
+    class FakeAgent:
+        def __init__(self):
+            self.settings = settings
+            self.frame_size = (1280, 720)
+            self.lens_session = None
+            self.lens_result = None
+            self.resets = 0
+
+        def reset_trigger(self):
+            self.resets += 1
+
+    agent = FakeAgent()
+    get_routes, post_routes = calibrate_page.routes(agent)
+    assert "/calibrate/motion-region" in post_routes
+    status, _, body = post_routes["/calibrate/motion-region"]({
+        "points": [[0.2, 0.05], [0.95, 0.05], [0.95, 0.95], [0.2, 0.95]],
+    })
+    payload = json.loads(body)
+    assert status == 200 and payload["ok"]
+    assert agent.resets == 1
+    assert geometry.load_motion_region(settings).area_frac == pytest.approx(0.675)
+
+    status, _, body = get_routes["/calibrate/state"]()
+    state = json.loads(body)
+    assert status == 200
+    assert state["motion_region"]["points"][0] == [0.2, 0.05]
+
+    status, _, body = post_routes["/calibrate/motion-region/delete"]({})
+    assert status == 200 and json.loads(body)["ok"]
+    assert agent.resets == 2
+    assert geometry.load_motion_region(settings) is None
+
+
+def test_whole_frame_lighting_jump_does_not_start_a_clip(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    dark = np.full((180, 320, 3), 60, dtype=np.uint8)
+    bright = np.full((180, 320, 3), 190, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(dark, i / 30).kind == "idle"
+
+    events = [trigger.feed(bright, i / 30).kind for i in range(60, 180)]
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+    assert trigger.last_outside_moving_frac is not None
+
+    # After the relearn warmup, a person inside the region still starts.
+    events = []
+    for i in range(180, 240):
+        frame = bright.copy()
+        x = 180 + (i - 180) % 100
+        frame[20:170, x:x + 40] = 40
+        events.append(trigger.feed(frame, i / 30).kind)
+    assert "start" in events
+
+
+def test_motion_region_sensor_mode_mismatch_is_not_used(settings_factory):
+    from gaitedge import geometry
+    from gaitedge.agent import Agent
+
+    settings = settings_factory(camera__backend="picamera2",
+                                camera__sensor_mode="full",
+                                camera__width=1280, camera__height=720)
+    region = geometry.MotionRegion.from_points(
+        [(0.2, 0.05), (0.95, 0.05), (0.95, 0.95), (0.2, 0.95)],
+        camera_backend="picamera2", sensor_mode="auto",
+        width=1280, height=720)
+    region.save(geometry.motion_region_path(settings))
+
+    loaded = geometry.load_motion_region(settings)
+    assert loaded.sensor_mode == "auto"
+    warning = loaded.view_warning(settings)
+    assert warning is not None and "sensor_mode auto" in warning
+    assert "not used" in geometry.describe(settings)["motion_region"]
+
+    trigger = Agent(settings)._make_trigger()
+    assert trigger.region_points == ()
+
+
+def test_motion_region_rotate_uses_effective_picture_size(settings_factory):
+    from gaitedge import geometry
+
+    # Camera delivers 1280x720, rotate 90 makes the recorded picture 720x1280.
+    # The region was clicked on that rotated picture, so it must not warn.
+    settings = settings_factory(camera__backend="picamera2",
+                                camera__sensor_mode="auto",
+                                camera__rotate=90,
+                                camera__width=1280, camera__height=720)
+    region = geometry.MotionRegion.from_points(
+        [(0.2, 0.05), (0.95, 0.05), (0.95, 0.95), (0.2, 0.95)],
+        camera_backend="picamera2", sensor_mode="auto", rotate=90,
+        width=720, height=1280)
+    assert region.view_warning(settings) is None
+
+    # Same effective shape but upside down: the polygon is in the wrong place.
+    flipped = settings_factory(camera__backend="picamera2",
+                               camera__sensor_mode="auto",
+                               camera__rotate=270,
+                               camera__width=1280, camera__height=720)
+    warning = region.view_warning(flipped)
+    assert warning is not None and "rotate 90" in warning
+
+
+def test_close_person_heavy_everywhere_without_brightness_jump_still_starts(
+        settings_factory, caplog):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    # Checkerboard background and inverted checkerboard "person" have the
+    # same mean brightness, so heavy change everywhere has no lighting jump.
+    yy, xx = np.mgrid[0:180, 0:320]
+    background = np.where((xx // 10 + yy // 10) % 2, 140, 40).astype(np.uint8)
+    background = np.repeat(background[:, :, None], 3, axis=2)
+    close_person = 180 - background
+    for i in range(60):
+        assert trigger.feed(background, i / 30).kind == "idle"
+
+    with caplog.at_level("WARNING", logger="gaitedge"):
+        events = [trigger.feed(close_person, i / 30).kind
+                  for i in range(60, 90)]
+    assert "start" in events
+    assert trigger.lighting_resets == 0
+    assert trigger.possible_camera_bumps >= 1
+    assert "possible camera bump" in caplog.text
+
+
+def test_lighting_jump_without_region_resets_instead_of_starting(
+        settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    trigger = MotionTrigger(settings, fps=30)
+    dark = np.full((180, 320, 3), 60, dtype=np.uint8)
+    bright = np.full((180, 320, 3), 190, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(dark, i / 30).kind == "idle"
+    events = [trigger.feed(bright, i / 30).kind for i in range(60, 120)]
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+
+
+@pytest.mark.parametrize("fps,ramp_frames", [(30, 8), (60, 20), (60, 90), (60, 150)])
+def test_gradual_lighting_ramp_does_not_start_a_clip(
+        settings_factory, fps, ramp_frames):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=fps, region_points=region)
+    for i in range(fps * 2):
+        frame = np.full((180, 320, 3), 60, dtype=np.uint8)
+        assert trigger.feed(frame, i / fps).kind == "idle"
+
+    events = []
+    start = fps * 2
+    for j in range(ramp_frames):
+        level = round(60 + (190 - 60) * (j + 1) / ramp_frames)
+        frame = np.full((180, 320, 3), level, dtype=np.uint8)
+        events.append(trigger.feed(frame, (start + j) / fps).kind)
+    for j in range(fps * 2):
+        frame = np.full((180, 320, 3), 190, dtype=np.uint8)
+        events.append(trigger.feed(frame, (start + ramp_frames + j) / fps).kind)
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+
+
+def test_dark_close_person_uneven_brightness_shift_still_starts(
+        settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    background = np.full((180, 320, 3), 140, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(background, i / 30).kind == "idle"
+
+    # Dark clothing fills the region and part of the outside: heavy change
+    # both sides and a large mean shift, but the sides shift unevenly.
+    frame = background.copy()
+    frame[:, 96:] = 40
+    events = [trigger.feed(frame, i / 30).kind for i in range(60, 90)]
+    assert "start" in events
+    assert trigger.lighting_resets == 0
+
+
+def test_local_lighting_mainly_inside_region_does_not_start(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.0, 0.0), (0.65, 0.0), (0.65, 1.0), (0.0, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    dark = np.full((180, 320, 3), 25, dtype=np.uint8)
+    for i in range(90):
+        assert trigger.feed(dark, i / 30).kind == "idle"
+
+    # The hallway side brightens a lot; the outside wall barely changes, so
+    # outside motion never reaches the heavy-change threshold. Every tile
+    # still shifts in the same direction, which is the lighting signature.
+    bright = dark.copy()
+    bright[:, :208] = 110
+    bright[:, 208:] = 32
+    events = [trigger.feed(bright, i / 30).kind for i in range(90, 180)]
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+
+
+def test_slow_local_light_fade_does_not_start(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=1.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.0, 0.0), (0.65, 0.0), (0.65, 1.0), (0.0, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    bright = np.full((180, 320, 3), 30, dtype=np.uint8)
+    bright[:, :208] = 120
+    for i in range(90):
+        assert trigger.feed(bright, i / 30).kind == "idle"
+
+    # The hallway fades over about 1.5 s while the outside wall barely
+    # changes. Broad motion appears before the full brightness signature,
+    # so the start decision has to wait for the signature to form.
+    events = []
+    for step in range(1, 91):
+        frame = bright.copy()
+        fade = min(step, 45) / 45
+        frame[:, :208] = int(120 - 90 * fade)
+        frame[:, 208:] = int(30 - 5 * fade)
+        events.append(trigger.feed(frame, (90 + step) / 30).kind)
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+
+
+def test_health_status_reports_no_motion_disk_and_camera(settings_factory, monkeypatch):
+    import time as _time
+
+    from gaitedge import health as health_mod
+    from gaitedge.agent import Agent
+
+    monkeypatch.setattr(health_mod, "clock_synchronized", lambda: False)
+    agent = Agent(settings_factory(health__no_motion_alert_s=3600,
+                                   health__disk_free_min_gb=999999))
+    agent._camera_running = True
+    agent._last_frame_mono = _time.monotonic() - 30
+    agent._health_state["last_motion_at"] = _time.time() - 7200
+    health = agent.health_status()
+    codes = {i["code"] for i in health["issues"]}
+    assert health["status"] == "error"
+    assert {"camera_stale", "disk_low", "clock_not_synchronized", "no_motion"} <= codes
+    assert health["camera"]["frame_age_s"] >= 30
+    assert agent._heartbeat()["health"]["status"] == "error"
+    assert agent._live_status()["health"]["status"] == "error"
+
+
+def test_health_state_persists_last_motion(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    settings = settings_factory()
+    agent = Agent(settings)
+    agent._health_state["last_motion_at"] = _time.time() - 60
+    agent._write_health_state(force=True)
+    again = Agent(settings)
+    assert again._health_state["last_motion_at"] == agent._health_state["last_motion_at"]
+
+
+def test_analysis_timeout_is_bounded(settings_factory, monkeypatch):
+    import subprocess
+    import time as _time
+    from types import SimpleNamespace
+
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory(health__analysis_timeout_s=0.2))
+    job = SimpleNamespace(dir=agent.settings.root, clip=agent.settings.root / "clip.mkv",
+                          id="timeout-job")
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        "gaitedge.agent.subprocess.Popen",
+        lambda *a, **k: real_popen(
+            ["python3", "-c", "import time; time.sleep(30)"],
+            stdout=k.get("stdout"), stderr=k.get("stderr")))
+    started = _time.monotonic()
+    assert agent._analyse_in_child(job) is False
+    assert _time.monotonic() - started < 5
+
+
+def test_health_ping_adapter_sends_minimal_status_without_token(settings_factory, monkeypatch):
+    from types import SimpleNamespace
+
+    from gaitedge.agent import Agent
+
+    calls = []
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        calls.append((url, data.decode(), headers, timeout))
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr("requests.post", fake_post)
+    agent = Agent(settings_factory(
+        health__ping_url="https://hc-ping.com/test-uuid",
+        upload__token="secret-token"))
+    assert agent._ping_health({"status": "ok", "issues": []}) is True
+    assert agent._ping_health(
+        {"status": "warning", "issues": [{"code": "no_motion"}]}) is True
+    assert agent._ping_health(
+        {"status": "error", "issues": [{"code": "camera_stale"}]}) is True
+    assert [c[0] for c in calls] == [
+        "https://hc-ping.com/test-uuid",
+        "https://hc-ping.com/test-uuid",
+        "https://hc-ping.com/test-uuid/fail",
+    ]
+    assert all("secret-token" not in c[1] for c in calls)
+    assert all("Authorization" not in c[2] for c in calls)
+    assert "status=warning" in calls[1][1] and "no_motion" in calls[1][1]
+
+
+def test_health_dead_camera_never_frames_is_error(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory())
+    agent._camera_running = True
+    agent._camera_opened_mono = _time.monotonic() - 600
+    agent._last_frame_mono = None
+    health = agent.health_status()
+    assert health["status"] == "error"
+    assert "camera_stale" in {i["code"] for i in health["issues"]}
+
+
+def test_health_restart_loop_and_camera_off_after_grace_are_errors(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    settings = settings_factory()
+    agent = Agent(settings)
+    agent._health_state["recent_starts"] = [_time.time() - 60, _time.time() - 30,
+                                           _time.time()]
+    agent._camera_running = False
+    agent._started_mono = _time.monotonic() - 120
+    health = agent.health_status()
+    by_code = {i["code"]: i["severity"] for i in health["issues"]}
+    assert by_code["restart_loop"] == "error"
+    assert by_code["camera_off"] == "error"
+
+
+def test_blackout_zeroes_written_clip_but_trigger_sees_original(settings_factory):
+    from gaitscreen.calibration.floor import FloorSetup
+
+    from gaitedge import geometry
+    from gaitedge.recorder import blackout_outside_polygon
+    from gaitedge.trigger import MotionTrigger
+
+    s = settings_factory()
+    FloorSetup.from_pixels(FLOOR_MARKS, 1280, 720, length_m=3, depth_m=1.2,
+                           diagonal_m=3.23).save(geometry.floor_path(s))
+    region = geometry.derived_motion_region(s, 1280, 720)
+    assert region is not None and len(region.points) == 6
+
+    frame = np.full((720, 1280, 3), 200, np.uint8)
+    written = blackout_outside_polygon(frame, region.points)
+    assert np.all(frame == 200)                 # trigger/original untouched
+    assert np.all(written[0, 0] == 0)           # outside walking area
+    assert np.any(written == 200)               # inside walking area remains
+
+    trigger = MotionTrigger(s, 60, region_points=region.points)
+    assert trigger.region_points == region.points
+
+
+def test_health_warns_when_blackout_enabled_without_region(settings_factory):
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory())
+    agent._region_points = None
+    health = agent.health_status()
+    assert "blackout_no_region" in {i["code"] for i in health["issues"]}

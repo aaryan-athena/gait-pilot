@@ -66,6 +66,7 @@ class SessionRecord:
     video_height: Optional[int] = None
     camera_side: Optional[str] = None
     view_kind: Optional[str] = None
+    measurement_hash: Optional[str] = None
     assistive_device: Optional[str] = None
     speed_feasibility: Optional[dict] = None
     recording_diagnostics: Optional[list] = None
@@ -349,7 +350,11 @@ class SessionRepository:
             "video_height": record.video_height,
             "camera_side": record.camera_side,
             "view_kind": record.view_kind,
+            "measurement_hash": record.measurement_hash,
             "assistive_device": record.assistive_device,
+            "assistive_device_source": quality.assistive_device_source,
+            "baseline_eligible": int(quality.baseline_eligible),
+            "baseline_ineligible_reason": quality.baseline_ineligible_reason,
             "n_strides_total": metrics.n_strides_total,
             "n_strides_valid": metrics.n_strides_valid,
             "n_passes": metrics.n_passes,

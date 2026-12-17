@@ -55,3 +55,5 @@ Thumbs.db
 # --- gaitedge development ----------------------------------------------------
 # Uploads stored by edge/tools/dev_receiver.py while testing.
 edge/received/
+gaitedge-data/
+edge/config/edge.laptop.yaml
