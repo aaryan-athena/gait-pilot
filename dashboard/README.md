@@ -191,7 +191,8 @@ it does, open the link and wait a minute.
 ## Sample data
 
 `public/sample-data.json` holds made-up walks for 20 residents, shown as a
-separate "Sample data" device marked **not real**. It never enters Firestore.
+separate "Residents" card. The page does not label them as made up, so tell
+anyone you show it to. They never enter Firestore.
 Delete the file and redeploy to remove it. To make a new set, from the
 repository root with `PYTHONPATH=src`:
 `python dashboard/tools/make_sample_data.py --end 2027-01-03`

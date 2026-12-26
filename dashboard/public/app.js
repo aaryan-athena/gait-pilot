@@ -191,7 +191,7 @@ function renderDevices() {
   const ids = deviceIds();
   $("devices").innerHTML = ids.length ? ids.map((id) => {
     if (isSample(id)) return `<div class="devcard ${id === state.deviceId ? "sel" : ""}" data-id="${esc(id)}">
-      <div class="row"><span class="name">${esc(state.sample.device.site)}</span>${pill("sample", "not real")}</div>
+      <div class="row"><span class="name">${esc(state.sample.device.site)}</span></div>
       <div class="muted">${esc(state.sample.device.note)}</div></div>`;
     const d = state.devices[id], h = d.health || {}, on = online(d);
     return `<div class="devcard ${id === state.deviceId ? "sel" : ""}" data-id="${esc(id)}">
@@ -207,8 +207,7 @@ function renderDevice() {
   const id = state.deviceId;
   if (isSample(id)) {
     $("walksCard").hidden = false; $("commandsCard").hidden = true;
-    $("device").innerHTML = `<section class="card"><div class="row"><h2>${esc(state.sample.device.site)}</h2>
-      ${pill("sample", "not real")}<span class="muted">${esc(state.sample.device.note)}</span></div></section>`;
+    $("device").innerHTML = "";
     return;
   }
   const d = id && state.devices[id];
@@ -293,21 +292,38 @@ function renderWalks() {
     return `<tr data-id="${esc(w._id)}" class="${w._id === state.walkId ? "sel" : ""} ${deleting ? "deleting" : ""}">
       <td style="white-space:nowrap">${esc(when(w.created_at))}</td>
       ${residents.length ? `<td style="white-space:nowrap">${esc(w.resident || "–")}</td>` : ""}
-      <td>${deleting ? pill("pending", "deleting") : pill(s.tone || "", s.tone || "?")} ${esc(s.headline || "")}</td>
+      <td class="result">${deleting ? pill("pending", "deleting") : pill(s.tone || "", s.tone || "?")} ${esc(s.headline || "")}</td>
       <td class="num">${m.gait_speed_mps != null ? num(m.gait_speed_mps, 2, " m/s") : ""}</td>
       <td class="num">${m.cadence_spm != null ? num(m.cadence_spm, 0) : ""}</td>
-      <td class="num">${s.quality_score != null ? num(s.quality_score, 2) : ""}</td>
-      <td class="num">${s.strides_valid ?? ""}</td>
-      <td class="num">${esc(dur(w.duration_s))}</td>
-      <td>${safeVideoUrl(w.video) ? "▶" : ""}</td></tr>`;
+      <td class="num extra">${s.quality_score != null ? num(s.quality_score, 2) : ""}</td>
+      <td class="num extra">${s.strides_valid ?? ""}</td>
+      <td class="num extra">${esc(dur(w.duration_s))}</td>
+      <td class="extra">${safeVideoUrl(w.video) ? "▶" : ""}</td></tr>`;
   }).join("");
   $("walks").querySelectorAll("tr").forEach((tr) => (tr.onclick = () => selectWalk(tr.dataset.id)));
+}
+
+// Row heights change when the details open or close; keep the walk's row visible.
+function keepRowInView(id) {
+  const pane = $("walksScroll");
+  const row = [...$("walks").children].find((tr) => tr.dataset.id === id);
+  if (!row) return;
+  const p = pane.getBoundingClientRect(), r = row.getBoundingClientRect();
+  const head = pane.querySelector("thead").offsetHeight;
+  if (r.top < p.top + head) pane.scrollTop -= p.top + head - r.top;
+  else if (r.bottom > p.bottom) pane.scrollTop += r.bottom - p.bottom;
 }
 
 function selectWalk(id) {
   state.walkId = id;
   renderWalks(); renderWalkDetail();
-  $("walkDetail").scrollIntoView({ behavior: "smooth", block: "start" });
+  $("walkDetail").scrollTop = 0;
+  // Side by side, bring both panes fully into view and keep the row in sight.
+  // On a narrow screen the details cover the page instead (style.css).
+  if (matchMedia("(min-width: 1001px)").matches) {
+    keepRowInView(id);
+    $("split").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 
 function renderWalkDetail() {
@@ -323,7 +339,7 @@ function renderWalkDetail() {
   const deleting = deletingIds();
   const pendingDelete = deleting.all || deleting.ids.has(w._id);
   let h = `<section class="card"><button class="btn close" id="closeWalk">close</button>
-    <h2>${w.resident ? esc(w.resident) + " · " : ""}${esc(when(w.created_at))} ${pill(s.tone || "", s.tone || "?")} ${w.sample ? pill("sample", "not real") : ""}</h2>
+    <h2>${w.resident ? esc(w.resident) + " · " : ""}${esc(when(w.created_at))} ${pill(s.tone || "", s.tone || "?")}</h2>
     <p><b>${esc(s.headline || "")}</b></p><p class="muted">${esc(s.detail || "")}</p>`;
   if (Array.isArray(w.cards) && w.cards.length) {
     h += `<h3>Measures</h3><div class="metrics">` + w.cards.map((c) => `<div class="metric ${esc(c.status)}">
@@ -378,9 +394,14 @@ function renderWalkDetail() {
   };
 }
 
-function closeWalk() { state.walkId = null; $("walkDetail").innerHTML = ""; renderWalks(); }
+function closeWalk() {
+  const id = state.walkId;
+  state.walkId = null; $("walkDetail").innerHTML = "";
+  renderWalks();
+  if (id) keepRowInView(id);
+}
 
-$("resident").addEventListener("change", (e) => { state.resident = e.target.value; closeWalk(); });
+$("resident").addEventListener("change", (e) => { state.resident = e.target.value; closeWalk(); $("walksScroll").scrollTop = 0; });
 
 // ---------------------------------------------------------------- actions log
 const ACTION_NAMES = {

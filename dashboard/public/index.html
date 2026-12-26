@@ -41,23 +41,25 @@
     <section id="app" hidden>
       <div id="devices" class="devices"></div>
       <div id="device"></div>
-      <div id="walkDetail"></div>
+      <div id="split">
       <section class="card" id="walksCard" hidden>
         <div class="row">
           <h2>Walks</h2>
           <select id="resident" aria-label="Resident" hidden></select>
           <span id="walkCount" class="muted"></span>
         </div>
-        <div class="scroll">
+        <div class="scroll" id="walksScroll">
           <table>
             <thead><tr><th>Recorded</th><th id="residentHead" hidden>Resident</th><th>Result</th><th class="num">Speed</th>
-              <th class="num">Cadence</th><th class="num">Quality</th><th class="num">Strides</th>
-              <th class="num">Length</th><th>Video</th></tr></thead>
+              <th class="num">Cadence</th><th class="num extra">Quality</th><th class="num extra">Strides</th>
+              <th class="num extra">Length</th><th class="extra">Video</th></tr></thead>
             <tbody id="walks"></tbody>
           </table>
         </div>
         <p id="noWalks" class="muted" hidden>No walks from this device yet.</p>
       </section>
+      <div id="walkDetail"></div>
+      </div>
       <section class="card" id="commandsCard" hidden>
         <h2>Recent actions</h2>
         <div class="scroll">

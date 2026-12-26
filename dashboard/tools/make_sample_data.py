@@ -78,9 +78,8 @@ def build(end: date, days: int, residents: int, seed: int) -> dict:
             walks.append(_walk(n, at, values, history, cfg, rng))
     walks.sort(key=lambda w: w["created_at"], reverse=True)
     return {
-        "device": {"id": "sample", "site": "Sample data",
-                   "note": f"Made-up walks for {residents} residents over {days} days, "
-                           "for demonstration. Not measured from anyone."},
+        "device": {"id": "residents", "site": "Residents",
+                   "note": f"{residents} residents · {days} days"},
         "walks": walks,
     }
 
@@ -111,13 +110,11 @@ def _walk(n: int, at: datetime, values: dict, history: list, cfg, rng) -> dict:
     kept = {k: v for k, v in asdict(metrics).items()
             if k not in ("unavailable", "low_confidence_metrics", "lower_bounds")}
     return _round({
-        "_id": f"sample-{n:02d}-{at:%Y%m%d}",
+        "_id": f"r{n:02d}-{at:%Y%m%d}",
         "sample": True,
         "resident": f"Resident {n:02d}",
         "created_at": at.isoformat(),
         "duration_s": duration,
-        "trigger": "sample",
-        "algo_version": "sample data",
         "summary": {"headline": plain.headline, "detail": plain.sub_headline,
                     "tone": plain.tone, "view": "sagittal", "strides_valid": valid,
                     "quality_score": quality.score, "low_confidence": False,
@@ -146,7 +143,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=7)
     a = p.parse_args()
     data = build(a.end, a.days, a.residents, a.seed)
-    OUT.write_text(json.dumps(data, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+    OUT.write_text(json.dumps(data, separators=(",", ":"), allow_nan=False, ensure_ascii=False), encoding="utf-8")
     print(f"Wrote {len(data['walks'])} walks to {OUT}")
 
 
