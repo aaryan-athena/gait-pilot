@@ -188,6 +188,14 @@ from `dashboard/`. `firebase.json` runs `build.mjs` first.
 Firestore may show a link to create an index the first time walks load. If
 it does, open the link and wait a minute.
 
+## Sample data
+
+`public/sample-data.json` holds made-up walks for 20 residents, shown as a
+separate "Sample data" device marked **not real**. It never enters Firestore.
+Delete the file and redeploy to remove it. To make a new set, from the
+repository root with `PYTHONPATH=src`:
+`python dashboard/tools/make_sample_data.py --end 2027-01-03`
+
 ## Using it
 
 - The **device cards** at the top show each Pi. A Pi is marked **offline** if

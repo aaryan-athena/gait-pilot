@@ -42,6 +42,8 @@ form input { display: block; width: 100%; margin-top: .25rem; padding: .55rem .7
 .pill.warning, .pill.watch { background: var(--warn-soft); color: var(--warn); }
 .pill.error, .pill.attention, .pill.offline, .pill.failed, .pill.rejected { background: var(--bad-soft); color: var(--bad); }
 .pill.pending, .pill.running { background: var(--info-soft); color: var(--info); }
+.pill.sample { background: var(--info-soft); color: var(--info); }
+select { font: inherit; padding: .25rem .5rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); }
 .pill.done { background: var(--accent-soft); color: var(--accent); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .6rem; margin-top: .8rem; }
 .tile { background: #f8fafa; border: 1px solid var(--line); border-radius: 10px; padding: .6rem .8rem; }
@@ -76,6 +78,7 @@ dt { color: var(--muted); } dd { margin: 0; word-break: break-word; }
 pre { background: #0f1c21; color: #cfe0e4; border-radius: 8px; padding: .7rem; max-height: 24rem; overflow: auto;
   font-size: .75rem; white-space: pre-wrap; word-break: break-all; }
 .close { float: right; }
+#walkDetail { scroll-margin-top: 4.5rem; }
 #toast { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff;
   border-radius: 10px; padding: .6rem 1rem; max-width: 90vw; box-shadow: 0 6px 24px #0004; z-index: 5; }
 #toast.bad { background: var(--bad); }

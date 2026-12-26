@@ -45,11 +45,12 @@
       <section class="card" id="walksCard" hidden>
         <div class="row">
           <h2>Walks</h2>
+          <select id="resident" aria-label="Resident" hidden></select>
           <span id="walkCount" class="muted"></span>
         </div>
         <div class="scroll">
           <table>
-            <thead><tr><th>Recorded</th><th>Result</th><th class="num">Speed</th>
+            <thead><tr><th>Recorded</th><th id="residentHead" hidden>Resident</th><th>Result</th><th class="num">Speed</th>
               <th class="num">Cadence</th><th class="num">Quality</th><th class="num">Strides</th>
               <th class="num">Length</th><th>Video</th></tr></thead>
             <tbody id="walks"></tbody>

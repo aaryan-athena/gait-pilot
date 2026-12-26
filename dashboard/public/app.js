@@ -24,6 +24,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
 
 const state = {
   user: null, devices: {}, deviceId: null, walks: [], commands: [], walkId: null,
+  sample: null, resident: "",
   unsub: { devices: null, walks: null, commands: null },
 };
 
@@ -38,7 +39,7 @@ function when(v) {
   const d = toDate(v);
   if (!d) return "";
   const today = new Date().toDateString() === d.toDateString();
-  return (today ? "" : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " ") +
+  return (today ? "Today" : d.toLocaleDateString([], { day: "numeric", month: "short" })) + " " +
     d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 function ago(v) {
@@ -88,6 +89,8 @@ onAuthStateChanged(auth, async (user) => {
   try { staff = (await getDoc(doc(db, "staff", user.uid))).exists(); } catch (e) { staff = false; }
   if (!staff) { $("uid").textContent = user.uid; $("notStaff").hidden = false; return; }
   $("app").hidden = false;
+  await loadSample();
+  if (state.user !== user) return;
   watchDevices();
 });
 
@@ -113,21 +116,46 @@ function stopAll() {
 }
 
 // ---------------------------------------------------------------- data
+// Made-up walks for demonstration (tools/make_sample_data.py), shown as their
+// own device and never mixed with a real one. Delete sample-data.json to
+// remove it.
+const isSample = (id) => !!state.sample && id === state.sample.device.id;
+async function loadSample() {
+  try {
+    const res = await fetch("sample-data.json");
+    state.sample = res.ok ? await res.json() : null;
+  } catch (e) { state.sample = null; }
+}
+// Real devices first, the sample last.
+function deviceIds() {
+  const real = Object.keys(state.devices).filter((id) => !isSample(id)).sort();
+  return state.sample ? [...real, state.sample.device.id] : real;
+}
+
 function watchDevices() {
   state.unsub.devices = onSnapshot(collection(db, "devices"), (snap) => {
     state.devices = {};
     snap.forEach((d) => (state.devices[d.id] = d.data()));
-    const ids = Object.keys(state.devices).sort();
+    const ids = deviceIds();
     if (!state.deviceId && ids.length) selectDevice(ids[0]);
     renderDevices(); renderDevice();
-  }, (err) => toast(`Could not read devices: ${err.message}`, true));
+  }, (err) => {
+    toast(`Could not read devices: ${err.message}`, true);
+    if (!state.deviceId && state.sample) selectDevice(state.sample.device.id);
+  });
 }
 
 function selectDevice(id) {
   if (state.unsub.walks) state.unsub.walks();
   if (state.unsub.commands) state.unsub.commands();
-  Object.assign(state, { deviceId: id, walks: [], commands: [], walkId: null });
+  state.unsub.walks = state.unsub.commands = null;
+  Object.assign(state, { deviceId: id, walks: [], commands: [], walkId: null, resident: "" });
   $("walkDetail").innerHTML = "";
+  if (isSample(id)) {
+    state.walks = state.sample.walks;
+    renderDevices(); renderDevice(); renderWalks();
+    return;
+  }
   state.unsub.walks = onSnapshot(
     query(collection(db, "devices", id, "walks"), orderBy("created_at", "desc"), limit(200)),
     (snap) => {
@@ -145,7 +173,7 @@ function selectDevice(id) {
 }
 
 async function command(action, extra = {}) {
-  if (!state.deviceId) return;
+  if (!state.deviceId || isSample(state.deviceId)) return;
   const data = {
     action, status: "pending", created_at: serverTimestamp(), created_by: state.user.uid, ...extra,
   };
@@ -160,8 +188,11 @@ async function command(action, extra = {}) {
 
 // ---------------------------------------------------------------- devices
 function renderDevices() {
-  const ids = Object.keys(state.devices).sort();
+  const ids = deviceIds();
   $("devices").innerHTML = ids.length ? ids.map((id) => {
+    if (isSample(id)) return `<div class="devcard ${id === state.deviceId ? "sel" : ""}" data-id="${esc(id)}">
+      <div class="row"><span class="name">${esc(state.sample.device.site)}</span>${pill("sample", "not real")}</div>
+      <div class="muted">${esc(state.sample.device.note)}</div></div>`;
     const d = state.devices[id], h = d.health || {}, on = online(d);
     return `<div class="devcard ${id === state.deviceId ? "sel" : ""}" data-id="${esc(id)}">
       <div class="row"><span class="name">${esc(d.site || id)}</span>
@@ -173,7 +204,14 @@ function renderDevices() {
 }
 
 function renderDevice() {
-  const id = state.deviceId, d = id && state.devices[id];
+  const id = state.deviceId;
+  if (isSample(id)) {
+    $("walksCard").hidden = false; $("commandsCard").hidden = true;
+    $("device").innerHTML = `<section class="card"><div class="row"><h2>${esc(state.sample.device.site)}</h2>
+      ${pill("sample", "not real")}<span class="muted">${esc(state.sample.device.note)}</span></div></section>`;
+    return;
+  }
+  const d = id && state.devices[id];
   $("walksCard").hidden = !d; $("commandsCard").hidden = !d;
   if (!d) { $("device").innerHTML = ""; return; }
   const h = d.health || {}, q = d.queue || {}, r = d.recording || {}, on = online(d);
@@ -238,13 +276,23 @@ function deletingIds() {
 
 function renderWalks() {
   const del = deletingIds();
-  $("walkCount").textContent = state.walks.length ? `${state.walks.length} shown, newest first` : "";
+  // Residents are only known for walks that carry a name.
+  const residents = [...new Set(state.walks.map((w) => w.resident).filter(Boolean))].sort();
+  if (!residents.includes(state.resident)) state.resident = "";
+  const pick = $("resident");
+  pick.hidden = $("residentHead").hidden = !residents.length;
+  pick.innerHTML = `<option value="">All residents</option>` +
+    residents.map((r) => `<option>${esc(r)}</option>`).join("");
+  pick.value = state.resident;
+  const shown = state.resident ? state.walks.filter((w) => w.resident === state.resident) : state.walks;
+  $("walkCount").textContent = shown.length ? `${shown.length} shown, newest first` : "";
   $("noWalks").hidden = state.walks.length > 0;
-  $("walks").innerHTML = state.walks.map((w) => {
+  $("walks").innerHTML = shown.map((w) => {
     const s = w.summary || {}, m = w.metrics || {};
     const deleting = del.all || del.ids.has(w._id);
     return `<tr data-id="${esc(w._id)}" class="${w._id === state.walkId ? "sel" : ""} ${deleting ? "deleting" : ""}">
       <td style="white-space:nowrap">${esc(when(w.created_at))}</td>
+      ${residents.length ? `<td style="white-space:nowrap">${esc(w.resident || "–")}</td>` : ""}
       <td>${deleting ? pill("pending", "deleting") : pill(s.tone || "", s.tone || "?")} ${esc(s.headline || "")}</td>
       <td class="num">${m.gait_speed_mps != null ? num(m.gait_speed_mps, 2, " m/s") : ""}</td>
       <td class="num">${m.cadence_spm != null ? num(m.cadence_spm, 0) : ""}</td>
@@ -275,7 +323,7 @@ function renderWalkDetail() {
   const deleting = deletingIds();
   const pendingDelete = deleting.all || deleting.ids.has(w._id);
   let h = `<section class="card"><button class="btn close" id="closeWalk">close</button>
-    <h2>${esc(when(w.created_at))} ${pill(s.tone || "", s.tone || "?")}</h2>
+    <h2>${w.resident ? esc(w.resident) + " · " : ""}${esc(when(w.created_at))} ${pill(s.tone || "", s.tone || "?")} ${w.sample ? pill("sample", "not real") : ""}</h2>
     <p><b>${esc(s.headline || "")}</b></p><p class="muted">${esc(s.detail || "")}</p>`;
   if (Array.isArray(w.cards) && w.cards.length) {
     h += `<h3>Measures</h3><div class="metrics">` + w.cards.map((c) => `<div class="metric ${esc(c.status)}">
@@ -318,7 +366,7 @@ function renderWalkDetail() {
     h += `<details style="margin-top:.8rem"><summary class="muted">Analysis notes (${w.notes.length})</summary><ul>` +
       w.notes.map((n) => `<li class="muted">${esc(n)}</li>`).join("") + `</ul></details>`;
   }
-  h += `<div class="actions">${pendingDelete ? pill("pending", "deletion requested")
+  if (!w.sample) h += `<div class="actions">${pendingDelete ? pill("pending", "deletion requested")
     : `<button class="btn danger" id="deleteWalk">Delete this walk…</button>`}</div>`;
   h += `</div></div></section>`;
   $("walkDetail").innerHTML = h;
@@ -331,6 +379,8 @@ function renderWalkDetail() {
 }
 
 function closeWalk() { state.walkId = null; $("walkDetail").innerHTML = ""; renderWalks(); }
+
+$("resident").addEventListener("change", (e) => { state.resident = e.target.value; closeWalk(); });
 
 // ---------------------------------------------------------------- actions log
 const ACTION_NAMES = {
